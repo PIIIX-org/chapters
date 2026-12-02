@@ -209,7 +209,7 @@ jobs:
   lab:
     needs: plan
     if: needs.plan.outputs.tier != 'none'
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     # Fast tier 7 to 9 min, full tier about an hour (docs/agents/lab.md).
     timeout-minutes: ${{ needs.plan.outputs.tier == 'full' && 180 || 60 }}
     permissions:
