@@ -104,8 +104,8 @@ function checkGold(s: Suite, lines: (path: string) => string[], root: string): v
 function elaraTools(repositoryId: string): ElaraTools {
   const mcp = ctx.mcp('adminAccount', 'bench')
   return {
-    async search(query) {
-      const r = await mcp.call('search', { query, repositoryId, limit: SEARCH_LIMIT })
+    async search(query, cursor) {
+      const r = await mcp.call('search', { query, repositoryId, limit: SEARCH_LIMIT, ...(cursor ? { cursor } : {}) })
       return { text: r.text, ms: r.ms, ok: r.ok }
     },
     async readFile(path, cursor) {

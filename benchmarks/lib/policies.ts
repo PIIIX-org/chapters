@@ -3,12 +3,12 @@
 // index Elara builds. Both stop as soon as every gold range has been in
 // their context (an oracle stop, the same for both), or when a cap is hit.
 //
-//   elara  search(question) -> each hit best first: the first hit, when it
+//   elara  search(question), following result-handle cursors within the
+//          episode caps -> each hit best first: the first hit, when it
 //          carries a location, is read as that span first (read_file
 //          `targets`, the same window around it the grep agent reads,
 //          #1058); then, when the gold is not in it (or the hit has no
-//          location), its file, read_file page by page (the default 4,000-token budget)
-//          following its cursor
+//          location), its file is read page by page following its cursor
 //   grep   rg --count (files ranked by matching lines) -> rg -n over the
 //          top files (first matches of each) -> ranged reads around them
 //
@@ -120,8 +120,8 @@ export interface PolicyRun {
 // ---- Elara -----------------------------------------------------------------
 
 export interface ElaraTools {
-  /** MCP `search` {query, repositoryId, limit: 10}. */
-  search(query: string): Promise<ToolResponse>
+  /** MCP `search` {query, repositoryId, limit: 10, cursor?}. */
+  search(query: string, cursor?: string): Promise<ToolResponse>
   /** MCP `read_file` {repositoryId, path, cursor?}: one page of the file. */
   readFile(path: string, cursor?: string): Promise<ToolResponse>
   /** MCP `read_file` {repositoryId, path, targets: [{lines: "start-end"}]}: those lines of the file (#416). */
@@ -238,12 +238,27 @@ export function readSpanPart(json: unknown): { start: number; end: number; next?
 
 export async function runElara(question: string, gold: readonly LineRange[], tools: ElaraTools, caps: Caps = CAPS): Promise<PolicyRun> {
   const ep = new Episode(gold, caps)
-  const res = await tools.search(question)
-  const { visible, truncated } = ep.clip(res.text)
-  const parsed = res.ok ? parseJson(res.text) : undefined
-  const hits = searchHits(parsed)
-  const ranges = hits.map(symbolLines).filter((r): r is LineRange => r !== null)
-  ep.record('search', question, visible, truncated, res.ms, res.ok, ranges)
+  const hits: SearchHit[] = []
+  let parsed: unknown
+  let searchCursor: string | undefined
+  const searchCursors = new Set<string>()
+  do {
+    const res = await tools.search(question, searchCursor)
+    const { visible, truncated } = ep.clip(res.text)
+    const current = res.ok && !truncated ? parseJson(visible) : undefined
+    if (searchCursor === undefined) parsed = current
+    const pageHits = searchHits(current)
+    hits.push(...pageHits)
+    const ranges = pageHits.map(symbolLines).filter((r): r is LineRange => r !== null)
+    ep.record('search', question, visible, truncated, res.ms, res.ok, ranges)
+    const cut: unknown = current && typeof current === 'object' ? Reflect.get(current, 'truncated') : undefined
+    const next: unknown = cut && typeof cut === 'object' ? Reflect.get(cut, 'cursor') : undefined
+    searchCursor = res.ok && !truncated && !ep.done && typeof next === 'string' && next.length > 0 ? next : undefined
+    if (searchCursor !== undefined) {
+      if (searchCursors.has(searchCursor)) throw new Error('search returned a repeated result-handle cursor')
+      searchCursors.add(searchCursor)
+    }
+  } while (searchCursor !== undefined)
   const ranking = dedupe(hits.map((h) => h.path).filter((p): p is string => typeof p === 'string'))
   const located = hits.map(hitLocation)
   const status = searchStatus(parsed)
