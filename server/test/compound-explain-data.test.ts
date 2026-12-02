@@ -48,6 +48,7 @@ beforeAll(async () => {
     { path: 'many.ts', content: Array.from({ length: 51 }, (_, i) => `export function f${i}() {}`).join('\n') + '\n' },
     { path: 'many-caller.ts', content: "import { f49, f50 } from './many'\nf49(); f50()\n" },
     { path: 'tied.ts', content: Array.from({ length: 51 }, (_, i) => `export function tie${i}() {}`).join('\n') + '\n' },
+    { path: 'mixed-tie.ts', content: `export class z { ${Array.from({ length: 50 }, (_, i) => `M${String(i).padStart(2, '0')}() {}`).join(' ')} }\n` },
     { path: 'union.ts', content: 'export class A { hit() {} }\nexport class B { hit() {} }\n' },
     { path: 'union-sites.txt', content: 'hit(); hit(); hit(); hit(); hit(); hit(); hit();\n' },
     { path: 'pending.ts', content: 'export function pending() {}\n' },
@@ -133,6 +134,19 @@ describe('compound explanation source data', () => {
     expect(result.extra.definitionOverflow).toBe(true)
   })
 
+  it('orders mixed kinds before names at the definition and inbound union boundary', async () => {
+    const [file] = await db.select({ id: repositoryFiles.id }).from(repositoryFiles)
+      .where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, 'union-sites.txt')))
+    await db.insert(codeEdges).values(['z', 'M48', 'M49'].map((targetName, index) => ({
+      sourceFileId: file!.id, repositoryId, line: 1, col: 50 + index, kind: 'call',
+      targetName, confidence: 'textual', context: 'z(); M48(); M49();',
+    })))
+    const result = await code({ kind: 'range', path: 'mixed-tie.ts', start: 1, end: 1 })
+    expect(result.definitions.map((item) => item.name)).toEqual(['z', ...Array.from({ length: 49 }, (_, i) => `M${String(i).padStart(2, '0')}`)])
+    expect(result.extra.definitionOverflow).toBe(true)
+    expect(result.callers.map((item) => item.col)).toEqual([50, 51])
+  })
+
   it('deduplicates overlapping definition matches before the global caller and test lookahead', async () => {
     const [file] = await db.select({ id: repositoryFiles.id }).from(repositoryFiles)
       .where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, 'union-sites.txt')))
@@ -177,6 +191,93 @@ describe('compound explanation source data', () => {
 
 
 describe('compound note source data', () => {
+  it('reports sparse catalog coverage as unknown before examining unbounded paths', async () => {
+    const owner = await createActiveUser()
+    const [vault] = await db.insert(vaults).values({ name: 'sparse-discovery', ownerId: owner.id }).returning()
+    await db.insert(notes).values([
+      { vaultId: vault!.id, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept' }, body: 'target\n' },
+      ...Array.from({ length: 300 }, (_, i) => ({
+        vaultId: vault!.id, type: 'concept', name: `sparse-${i}`,
+        path: `sparse/${String(i).padStart(3, '0')}-${'x'.repeat(280)}`,
+        frontmatter: { type: 'concept' }, body: 'unrelated\n',
+      })),
+    ])
+    const result = await loadNoteExplanation(vault!.id, 'docs/target', new ExplainWork())
+    expect(result.cites).toEqual([])
+    expect(result.incomplete).toBe(true)
+    expect(result.transient).toBe(true)
+    expect(result.extra.citationBudget).toBe(true)
+    expect(result.extra.unavailableAliases).toBe(true)
+  })
+
+  it('does not materialize an oversized stored discovery path as a citation key', async () => {
+    const owner = await createActiveUser()
+    const [vault] = await db.insert(vaults).values({ name: 'oversized-discovery', ownerId: owner.id }).returning()
+    const [, source] = await db.insert(notes).values([
+      { vaultId: vault!.id, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept' }, body: 'target\n' },
+      { vaultId: vault!.id, type: 'concept', name: 'long', path: `refs/${'x'.repeat(EXPLAIN_LIMITS.notePath)}`, frontmatter: { type: 'concept' }, body: '[[docs/target]]\n' },
+    ]).returning()
+    await db.insert(noteLinks).values({ sourceNoteId: source!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 })
+    const result = await loadNoteExplanation(vault!.id, 'docs/target', new ExplainWork())
+    expect(result.cites).toEqual([])
+    expect(result.incomplete).toBe(true)
+    expect(result.transient).toBe(true)
+    expect(result.extra.unavailableCitations).toBe(true)
+    expect(result.extra.unavailableAliases).toBe(true)
+  })
+  it('marks an otherwise complete negative unknown when prior work prevents discovery admission', async () => {
+    const owner = await createActiveUser()
+    const [vault] = await db.insert(vaults).values({ name: 'charged-discovery', ownerId: owner.id }).returning()
+    await db.insert(notes).values({
+      vaultId: vault!.id, type: 'concept', name: 'target', path: 'docs/target',
+      frontmatter: { type: 'concept' }, body: 'target\n',
+    })
+    const complete = await loadNoteExplanation(vault!.id, 'docs/target', new ExplainWork())
+    expect(complete.cites).toEqual([])
+    expect(complete.incomplete).toBe(false)
+    const work = new ExplainWork()
+    work.visit(2_050_000)
+    const partial = await loadNoteExplanation(vault!.id, 'docs/target', work)
+    expect(partial.cites).toEqual([])
+    expect(partial.incomplete).toBe(true)
+    expect(partial.transient).toBe(true)
+    expect(partial.extra.citationBudget).toBe(true)
+  })
+
+  it('retains exact-path precedence over a competing shorthand alias', async () => {
+    const owner = await createActiveUser()
+    const [vault] = await db.insert(vaults).values({ name: 'alias-precedence', ownerId: owner.id }).returning()
+    const [, , shorthand, canonical] = await db.insert(notes).values([
+      { vaultId: vault!.id, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept' }, body: 'target\n' },
+      { vaultId: vault!.id, type: 'concept', name: 'other', path: 'target', frontmatter: { type: 'concept' }, body: 'other\n' },
+      { vaultId: vault!.id, type: 'concept', name: 'shorthand', path: 'refs/a', frontmatter: { type: 'concept' }, body: '[[target]]\n' },
+      { vaultId: vault!.id, type: 'concept', name: 'canonical', path: 'refs/b', frontmatter: { type: 'concept' }, body: '[[docs/target]]\n' },
+    ]).returning()
+    await db.insert(noteLinks).values([
+      { sourceNoteId: shorthand!.id, targetPath: 'target', startLine: 1, endLine: 1 },
+      { sourceNoteId: canonical!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 },
+    ])
+    const result = await loadNoteExplanation(vault!.id, 'docs/target', new ExplainWork())
+    expect(result.cites.map((cite) => cite.id)).toEqual([canonical!.id])
+    expect(result.incomplete).toBe(false)
+  })
+
+  it('finds the first usable link after many invalid links from one source', async () => {
+    const owner = await createActiveUser()
+    const [vault] = await db.insert(vaults).values({ name: 'late-usable-link', ownerId: owner.id }).returning()
+    const [, source] = await db.insert(notes).values([
+      { vaultId: vault!.id, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept' }, body: 'target\n' },
+      { vaultId: vault!.id, type: 'concept', name: 'source', path: 'docs/source', frontmatter: { type: 'concept' }, body: `${'x\n'.repeat(60)}[[docs/target]]\n` },
+    ]).returning()
+    await db.insert(noteLinks).values(Array.from({ length: 61 }, (_, i) => ({
+      sourceNoteId: source!.id, targetPath: 'docs/target', startLine: i + 1, endLine: i === 60 ? 61 : 100,
+    })))
+    const result = await loadNoteExplanation(vault!.id, 'docs/target', new ExplainWork())
+    expect(result.cites.map((cite) => cite.id)).toEqual([source!.id])
+    expect(result.incomplete).toBe(false)
+  })
+
+
   it('confines same-path targets and backlinks to each vault independently', async () => {
     for (const [id, path, linkLine] of [
       [vaultId, 'docs/local', 2],

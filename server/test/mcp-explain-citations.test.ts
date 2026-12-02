@@ -11,7 +11,7 @@ import { flushExtraction } from '../src/repositories/extraction-queue.js'
 import { flushEmbeddings } from '../src/search/embedding-queue.js'
 import { flushProjections } from '../src/notes/projector.js'
 import { db } from '../src/db/client.js'
-import { codeEdges, repositoryFiles } from '../src/db/schema.js'
+import { codeEdges, noteLinks, notes, repositoryFiles } from '../src/db/schema.js'
 import { renderNoteFile } from '../src/notes/projector.js'
 import { createActiveUser, loginCookie } from './helpers.js'
 
@@ -27,6 +27,7 @@ type Answer = {
   tests?: Array<{ id: string; at: string; col: number; source: { repositoryId: string; path: string; sha256: string; tree: string } }>
   filter?: { within: string; sections: Record<string, { scanned: number; matched: number; more: boolean }> }
   truncated: false | { level: string }
+  snapshot?: string
 }
 
 async function post<T>(url: string, body: Record<string, unknown>, as = cookie): Promise<T> {
@@ -80,6 +81,44 @@ afterAll(async () => {
 })
 
 describe('compound explanation citation provenance', () => {
+  it('reports unknown filtered citation coverage without caching a sparse negative', async () => {
+    const name = 'explain-sparse-coverage'
+    const repositoryId = await repository(name, { 'src/sparse.ts': 'export function sparseTarget() { return 1 }\n' })
+    const vaultId = await vault('explain-sparse-coverage-vault')
+    await db.insert(notes).values(Array.from({ length: 270 }, (_, i) => ({
+      vaultId, type: 'docs', name: `sparse-${i}`,
+      path: `sparse/${String(i).padStart(3, '0')}-${'x'.repeat(280)}`,
+      frontmatter: { type: 'docs' }, body: 'unrelated\n',
+    })))
+    const first = await explain(repositoryId, 'sparseTarget', 6000, 'fresh-evidence')
+    expect(first.json.cites).toEqual([])
+    expect(first.json.filter?.sections.cites).toMatchObject({ scanned: 0, matched: 0, more: true })
+    expect(first.json.snapshot).toBeUndefined()
+
+    await db.delete(notes).where(eq(notes.vaultId, vaultId))
+    const [source] = await db.insert(notes).values({
+      vaultId, type: 'docs', name: 'fresh', path: 'docs/fresh',
+      frontmatter: { type: 'docs' }, body: `fresh-evidence [[repo:${name}/src/sparse.ts]]\n`,
+    }).returning()
+    await db.insert(noteLinks).values({
+      sourceNoteId: source!.id, targetPath: `repo:${name}/src/sparse.ts`, startLine: 1, endLine: 1,
+      context: 'fresh-evidence',
+    })
+    const second = await explain(repositoryId, 'sparseTarget', 6000, 'fresh-evidence')
+    expect(second.json.cites).toEqual([expect.objectContaining({ vault: vaultId, at: expect.stringMatching(/^docs\/fresh#L\d+/) })])
+  })
+
+  it('finds citations written with symbol and line fragments', async () => {
+    const name = 'explain-fragment-citations'
+    const repositoryId = await repository(name, { 'src/fragment.ts': 'export function fragmentTarget() { return 1 }\n' })
+    const vaultId = await vault('explain-fragment-citation-vault')
+    await note(vaultId, 'symbol', `[[repo:${name}/src/fragment.ts#fragmentTarget]]\n`)
+    await note(vaultId, 'line', `[[code:${name}:src/fragment.ts#L1]]\n`)
+    await flushEmbeddings()
+    const { json } = await explain(repositoryId, 'fragmentTarget', 6000)
+    expect(json.cites.map((cite) => cite.at.split('#')[0])).toEqual(['docs/line', 'docs/symbol'])
+  })
+
   it('repeated links and an invalid alias cannot hide the next distinct readable note', async () => {
     const name = 'explain-distinct-citations'
     const path = 'src/a:b.ts'

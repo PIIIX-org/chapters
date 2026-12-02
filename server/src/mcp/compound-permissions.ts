@@ -1,13 +1,11 @@
 import { sql } from 'drizzle-orm'
-import { PgDialect } from 'drizzle-orm/pg-core'
-import { sql as client } from '../db/client.js'
+import { db } from '../db/client.js'
 import type { McpAuth } from '../vaults/mcp-connection-routes.js'
 import type { CacheResources, Epochs } from '../cache/key.js'
 import { McpToolError } from './errors.js'
 import { EXPLAIN_LIMITS, ExplainWork, explainTooLarge } from './explain-work.js'
 
 export type CompoundRecovery = { knownAccessible: boolean; suggestions: string[]; oversized: boolean; overflow: boolean }
-const dialect = new PgDialect()
 
 /** One snapshot of the live caller, grants and requested resource epochs. */
 export async function compoundPermissions(
@@ -99,26 +97,19 @@ export async function compoundPermissions(
       (SELECT coalesce(jsonb_object_agg(r.id, coalesce(e.epoch, 0)::text), '{}'::jsonb) FROM repositories r LEFT JOIN index_epochs e ON e.scope = 'repository' AND e.scope_id = r.id
         WHERE r.id = ANY(${`{${resources?.repositoryIds.join(',') ?? ''}}`}::uuid[])) AS repositories
       ${recoveryColumns}`
-  const compiled = dialect.sqlToQuery(statement)
-  const query = client.unsafe(compiled.sql, compiled.params as never[])
-  let timer: ReturnType<typeof setTimeout> | undefined
-  const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      reject(new McpToolError('BUSY', 'permission check timed out; retry'))
-      try {
-        void Promise.resolve(query.cancel()).catch(() => {
-          console.error('permission query cancellation failed')
-        })
-      } catch {
-        console.error('permission query cancellation failed')
-      }
-    }, 5000)
-  })
   let rows: Array<{ permission: string; live: boolean; vault_ok: boolean; repo_ok: boolean; selected: string[]; vaults: Record<string, string>; repositories: Record<string, string>; known?: boolean; hints_overflow?: boolean; hints_oversized?: boolean; hints?: Array<{ id: string; name: string }> }>
   try {
-    rows = await Promise.race([query, deadline]) as unknown as typeof rows
-  } finally {
-    if (timer !== undefined) clearTimeout(timer)
+    rows = await db.transaction(async (tx) => {
+      await tx.execute(sql`SET LOCAL statement_timeout = '5000ms'`)
+      return await tx.execute(statement) as unknown as typeof rows
+    })
+  } catch (error) {
+    let cause: unknown = error
+    while (cause && typeof cause === 'object') {
+      if ('code' in cause && cause.code === '57014') throw new McpToolError('BUSY', 'permission check interrupted; retry')
+      cause = 'cause' in cause ? cause.cause : null
+    }
+    throw error
   }
   const [row] = rows
   if (!row?.live) throw new McpToolError('TOOL_NOT_ALLOWED', 'connection or pinned resource is no longer authorized')
@@ -127,6 +118,9 @@ export async function compoundPermissions(
   for (const id of vaultIds) work.string(id, 36, 'vault id')
   if (target?.repositoryId) work.string(target.repositoryId, 36, 'repository id')
   if (vaultIds.length + (target?.repositoryId ? 1 : 0) > EXPLAIN_LIMITS.resources) explainTooLarge('resources', vaultIds.length + (target?.repositoryId ? 1 : 0), EXPLAIN_LIMITS.resources)
+  // Charge bounded UUID comparisons before canonicalizing the selected set.
+  work.visit(vaultIds.length * 36 * 16)
+  vaultIds.sort()
   const resolved = resources ?? { vaultIds, repositoryIds: target?.repositoryId ? [target.repositoryId] : [] }
   const epochs = { permission: row.permission, vaults: row.vaults, repositories: row.repositories }
   work.json(epochs, 2)

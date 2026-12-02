@@ -6,6 +6,7 @@ import type { FastifyInstance } from 'fastify'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { sql } from 'drizzle-orm'
+import { PostgresJsSession } from 'drizzle-orm/postgres-js/session'
 import { buildApp } from '../src/app.js'
 import { readEpochs } from '../src/cache/key.js'
 import { db } from '../src/db/client.js'
@@ -191,6 +192,51 @@ describe('compound explanation snapshots', () => {
     }
   })
 
+
+  it('continues an unchanged snapshot when raw selected vault IDs arrive in reverse order', async () => {
+    const extra = (await app.inject({ method: 'POST', url: '/api/vaults', headers: { cookie }, body: { name: 'compound reverse order' } })).json<{ id: string }>().id
+    try {
+      let firstSelected: string[] | undefined
+      let reverse = false
+      let reversed = 0
+      const original = PostgresJsSession.prototype.prepareQuery
+      const spy = vi.spyOn(PostgresJsSession.prototype, 'prepareQuery').mockImplementation(function (this: typeof PostgresJsSession.prototype, ...args) {
+        const prepared = original.apply(this, args)
+        if (/\bpermission_epoch\b/.test(args[0].sql)) {
+          const execute = prepared.execute.bind(prepared)
+          prepared.execute = async (...executeArgs) => {
+            const rows = await execute(...executeArgs)
+            const row = (rows as Array<{ selected?: string[] }>)[0]
+            if (row?.selected && row.selected.length > 1) {
+              if (!reverse) firstSelected = [...row.selected]
+              else {
+                expect([...row.selected].sort()).toEqual([...firstSelected!].sort())
+                row.selected = [...firstSelected!].reverse()
+                reversed++
+              }
+            }
+            return rows
+          }
+        }
+        return prepared
+      })
+      try {
+        const page = await continuation()
+        expect(firstSelected).toBeDefined()
+        const resources = { vaultIds: [vault, extra], repositoryIds: [repo] }
+        const before = await readEpochs(resources)
+        reverse = true
+        const next = await call({ repositoryId: repo, budget_tokens: page.budget, cursor: page.cursor })
+        expect(reversed).toBeGreaterThan(0)
+        expect(next.error, next.text).toBe(false)
+        expect(await readEpochs(resources)).toEqual(before)
+      } finally {
+        spy.mockRestore()
+      }
+    } finally {
+      await db.execute(sql`DELETE FROM vaults WHERE id = ${extra}`)
+    }
+  })
 
   it('keeps a positive snapshot usable after an unchanged logical value is physically rewritten', async () => {
     const page = await continuation()

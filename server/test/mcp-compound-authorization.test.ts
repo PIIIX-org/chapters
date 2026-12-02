@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { PostgresJsSession } from 'drizzle-orm/postgres-js/session'
 import { sql } from 'drizzle-orm'
-import { db, sql as pg } from '../src/db/client.js'
+import { db } from '../src/db/client.js'
 import { buildApp } from '../src/app.js'
 import * as cache from '../src/cache/key.js'
 import * as permissions from '../src/mcp/compound-permissions.js'
@@ -238,7 +238,19 @@ describe('compound explanation authorization', () => {
   })
 
   it('keeps ID recovery within the shared four-statement permission budget', async () => {
-    const statements = vi.spyOn(pg, 'unsafe')
+    let snapshots = 0
+    const original = PostgresJsSession.prototype.prepareQuery
+    const statements = vi.spyOn(PostgresJsSession.prototype, 'prepareQuery').mockImplementation(function (this: typeof PostgresJsSession.prototype, ...args) {
+      const prepared = original.apply(this, args)
+      const execute = prepared.execute.bind(prepared)
+      prepared.execute = async (...executeArgs) => {
+        const rows = await execute(...executeArgs)
+        const row = Array.isArray(rows) ? rows[0] : undefined
+        if (row && typeof row === 'object' && 'permission' in row && 'selected' in row && 'vault_ok' in row && 'repo_ok' in row) snapshots++
+        return rows
+      }
+      return prepared
+    })
     try {
       for (const [repositoryId, query, expected] of [
         ['bad-id', 'alpha', 2],
@@ -246,15 +258,38 @@ describe('compound explanation authorization', () => {
         [repo, 'symbol-that-does-not-exist', 4],
       ] as const) {
         statements.mockClear()
+        snapshots = 0
         const result = await ask(account, { repositoryId, query, refs: 'explain' })
         expect(result.error).toBe(true)
-        const count = statements.mock.calls.filter(([statement]) => /\bpermission_epoch\b/.test(statement)).length
-        expect(count).toBe(expected)
+        expect(snapshots).toBe(expected)
+        expect(statements.mock.calls.filter(([statement]) => /SET LOCAL statement_timeout = '5000ms'/.test(statement.sql))).toHaveLength(expected)
       }
     } finally {
       statements.mockRestore()
     }
   })
+
+  it('survives a real permission statement timeout and serves a subsequent SDK request', async () => {
+    const locked = deferred()
+    const release = deferred()
+    const holder = db.transaction(async (tx) => {
+      await tx.execute(sql`LOCK TABLE instance_state IN ACCESS EXCLUSIVE MODE`)
+      locked.resolve()
+      await release.promise
+    })
+    try {
+      await Promise.race([locked.promise, holder])
+      const timedOut = await ask(account, { repositoryId: repo, query: 'alpha', refs: 'explain' })
+      expect(timedOut.error).toBe(true)
+      expect(timedOut.text).toMatch(/BUSY/)
+    } finally {
+      release.resolve()
+      await holder
+    }
+    const next = await ask(account, { repositoryId: repo, query: 'alpha', refs: 'explain' })
+    expect(next.error, next.text).toBe(false)
+    expect(next.text).toContain('alpha')
+  }, 30_000)
 
   it('reauthorizes real oversized and exhausted source failures for shared accounts and pins', async () => {
     const [note] = await db.execute(sql`SELECT id, body FROM notes WHERE vault_id = ${vault} AND path = 'docs/target'`) as unknown as Array<{ id: string; body: string }>
@@ -415,7 +450,20 @@ describe('compound explanation authorization', () => {
       expect(explicitView.isError).not.toBe(true)
       const defaultContent = JSON.parse(toolText(defaultView.content as unknown[]))
       const explicitContent = JSON.parse(toolText(explicitView.content as unknown[]))
-      expect({ communities: defaultContent.communities, edges: defaultContent.edges }).toEqual({ communities: explicitContent.communities, edges: explicitContent.edges })
+      expect(defaultContent.aggregated).toBe(true)
+      expect(explicitContent.aggregated).toBe(true)
+      expect(defaultContent.nodes.length).toBeGreaterThan(0)
+      expect(defaultContent.nodes.reduce((sum: number, node: { size: number }) => sum + node.size, 0)).toBe(field === 'vaultId' ? 2 : 1)
+      expect(defaultContent.nodes.reduce((sum: number, node: { noteCount: number }) => sum + node.noteCount, 0)).toBe(field === 'vaultId' ? 2 : 0)
+      expect(defaultContent.nodes.reduce((sum: number, node: { codeCount: number }) => sum + node.codeCount, 0)).toBe(field === 'repositoryId' ? 1 : 0)
+      expect(Array.isArray(defaultContent.edges)).toBe(true)
+      for (const node of defaultContent.nodes as Array<{ community: number; size: number; noteCount: number; codeCount: number }>) {
+        const members = omitted.nodes.filter((member: { community: number }) => member.community === node.community)
+        expect(node.size).toBe(members.length)
+        expect(node.noteCount).toBe(members.filter((member: { id: string }) => noteIds.includes(member.id)).length)
+        expect(node.codeCount).toBe(members.filter((member: { id: string }) => fileIds.includes(member.id)).length)
+      }
+      expect({ nodes: defaultContent.nodes, edges: defaultContent.edges }).toEqual({ nodes: explicitContent.nodes, edges: explicitContent.edges })
       for (const otherId of ['not-a-uuid', '00000000-0000-4000-8000-000000000000']) {
         const mismatch = await graph(client, { [field]: otherId })
         expect(mismatch.error).toBe(true)

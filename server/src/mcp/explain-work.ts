@@ -1,5 +1,8 @@
 import { McpToolError } from './errors.js'
 
+const PERMISSION_CONTROL_MATERIALIZED = 512
+const PERMISSION_CONTROL_VISITED = 1024
+
 export const EXPLAIN_LIMITS = {
   codePath: 4096,
   notePath: 512,
@@ -39,6 +42,7 @@ export class ExplainWork {
   private nodes = 0
   private dataStatements = 0
   private permissionStatements = 0
+  private permissionControls = 0
 
   private limits = { materialized: EXPLAIN_LIMITS.materialized as number, visited: EXPLAIN_LIMITS.visited as number, nodes: EXPLAIN_LIMITS.nodeVisits as number, permission: EXPLAIN_LIMITS.permissionStatements as number }
 
@@ -47,8 +51,8 @@ export class ExplainWork {
     const materialized = 128 * 1024
     const visited = 512 * 1024
     const nodes = 4096
-    this.materialize(materialized)
-    this.visit(visited, nodes)
+    this.materialize(materialized - PERMISSION_CONTROL_MATERIALIZED)
+    this.visit(visited - PERMISSION_CONTROL_VISITED, nodes)
     this.sql('permission')
     const reserved = new ExplainWork()
     reserved.limits = { materialized, visited, nodes, permission: 1 }
@@ -86,6 +90,12 @@ export class ExplainWork {
     } else {
       const total = this.permissionStatements + 1
       if (total > this.limits.permission) explainTooLarge('compound permission/epoch statements', total, this.limits.permission)
+      // BEGIN, SET LOCAL and COMMIT or ROLLBACK are prepaid for each snapshot.
+      const controls = this.permissionControls + 3
+      if (controls > this.limits.permission * 3) explainTooLarge('compound permission transaction controls', controls, this.limits.permission * 3)
+      this.materialize(PERMISSION_CONTROL_MATERIALIZED)
+      this.visit(PERMISSION_CONTROL_VISITED)
+      this.permissionControls = controls
       this.permissionStatements = total
     }
   }

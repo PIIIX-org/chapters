@@ -84,6 +84,21 @@ describe('compound work reservations', () => {
     expect(() => reserved.visit(EXPLAIN_LIMITS.visited)).toThrow(expect.objectContaining({ code: 'TOO_LARGE' }))
   })
 
+  test('charges transaction controls inside the prepaid final permission allowance', () => {
+    const ordinary = new ExplainWork()
+    ordinary.sql('permission')
+    expect(ordinary.canMaterialize(EXPLAIN_LIMITS.materialized)).toBe(false)
+    expect(ordinary.canVisit(EXPLAIN_LIMITS.visited)).toBe(false)
+    const parent = new ExplainWork()
+    const reserved = parent.reservePermission()
+    expect(parent.canMaterialize(EXPLAIN_LIMITS.materialized - 128 * 1024)).toBe(true)
+    expect(parent.canVisit(EXPLAIN_LIMITS.visited - 512 * 1024)).toBe(true)
+    reserved.sql('permission')
+    expect(reserved.canMaterialize(128 * 1024)).toBe(false)
+    expect(reserved.canVisit(512 * 1024)).toBe(false)
+    expect(() => reserved.sql('permission')).toThrow(expect.objectContaining({ code: 'TOO_LARGE' }))
+  })
+
   test('unsupported presentation is not mislabeled as proven oversize', () => {
     let failure: unknown
     try { explainUnavailable('compressed metadata') } catch (error) { failure = error }

@@ -2958,13 +2958,19 @@ UI hides `+ Save view` and `Delete` from users these rules refuse.
     Compound admission is bounded: code1MiB, note body64KiB, canonical note96KiB,
     each uncompressed frontmatter datum2KiB (256 nodes, depth16,64 keys/map,
     key128B/string1024B), note path512B/code path4096B,256 resources,
-    aggregate2MiB materialization and2MiB repeated processing,16 data/4
-    permission statements; source statements time out at1000ms without retry.
+    aggregate2MiB materialization and2MiB repeated processing,16 data statements
+    and4 logical permission snapshots. Each permission snapshot also prepays
+    three bounded transaction controls, at most12 per request, including the
+    final live authorization check. Source statements time out at1000ms;
+    permission statements use a transaction-local5000ms timeout. Neither
+    automatically retries or changes another request's database settings.
     Known violations are `TOO_LARGE`/`rule:size-exceeded`. Compressed, unsupported
     numeric/presentation or unprovable canonical bounds are nonretryable
     `CONFLICT`/`rule:presentation-unavailable`, not proof of oversize.
     These whole-source admissions also tighten availability of legacy
-    symbol/plain-line requests. Authorized unavailable references are explicit
+    symbol/plain-line requests. Citation and alias discovery bound and charge
+    examined keys before filtering; reaching that bound is unknown coverage,
+    not proof of no matches. Authorized unavailable references are explicit
     incompleteness, never invented locations. Unknown presentation eligibility
     cannot issue a durable snapshot/cursor; bounded positive snapshots remain
     valid under unchanged logical authorization/identity. The MCP-only explain

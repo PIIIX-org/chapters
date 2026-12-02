@@ -227,7 +227,7 @@ export async function loadCodeExplanation(repositoryId: string, target: ExplainC
       const end = target.kind === 'range' ? Math.min(target.end ?? lines, lines) : start
       if (Number.isSafeInteger(start) && start > 0 && start <= lines) {
         keys = await definitionKeys(tx, work, repositoryId, sql`b.owner_id = ${fileKey.id} AND b.start_line <= ${end} AND b.end_line >= ${start}`,
-          target.kind === 'line' ? sql`b.end_line - b.start_line, b.start_line DESC, b.block_id COLLATE "C"` : sql`b.start_line, b.end_line, ${SYMBOL_NAME} COLLATE "C", b.block_id COLLATE "C"`)
+          target.kind === 'line' ? sql`b.end_line - b.start_line, b.start_line DESC, b.block_id COLLATE "C"` : sql`b.start_line, b.end_line, b.symbol_kind COLLATE "C", ${SYMBOL_NAME} COLLATE "C", b.block_id COLLATE "C"`)
         if (target.kind === 'line') keys = keys.slice(0, 1)
       }
       reserve(work, targetFile.path.length * 3 + 64)
@@ -348,91 +348,172 @@ export async function loadCodeExplanation(repositoryId: string, target: ExplainC
   }, { isolationLevel: 'repeatable read', accessMode: 'read only' }).catch(dataFailure)
 }
 
-type CitationKey = { id: string; vaultId: string }
+type CitationKey = { id: string; vaultId: string; path: string }
 type CitationLink = { id: string; startLine: number; endLine: number; context: string | null; unsafe: boolean }
 
-/** Select distinct source identities before fetching any note or link payload. */
-async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, predicate: SQL): Promise<CitationKey[]> {
-  const keyBound = 257 * (EXPLAIN_LIMITS.notePath + 128)
-  const scanAllowance = 512 * 1024
-  if (!work.canMaterialize(keyBound) || !work.canVisit(keyBound + scanAllowance)) {
-    data.incomplete = true
-    data.extra.citationBudget = true
-    return []
-  }
-  reserve(work, keyBound)
-  work.visit(scanAllowance)
-  const rows = await query<{ id: string | null; vaultId: string | null; scanned: number; bounded: boolean; unavailable: boolean; unlocated: boolean }>(tx, work, sql`
-    WITH discovered AS MATERIALIZED (
-      SELECT n.id, n.vault_id, n.path
-      FROM notes n
-      WHERE n.deleted_at IS NULL AND EXISTS (
-        SELECT 1 FROM note_links l WHERE l.source_note_id = n.id AND ${predicate}
-      )
-      ORDER BY n.path COLLATE "C", n.vault_id, n.id LIMIT 257
-    ), candidates AS MATERIALIZED (
-      SELECT d.id, d.vault_id, d.path, octet_length(d.path) AS path_bytes, octet_length(n.body) AS body_bytes
-      FROM discovered d JOIN notes n ON n.id = d.id
-      ORDER BY d.path COLLATE "C", d.vault_id, d.id LIMIT 256
-    ), planned AS MATERIALIZED (
-      SELECT *, sum(CASE WHEN path_bytes <= ${EXPLAIN_LIMITS.notePath} AND body_bytes <= ${EXPLAIN_LIMITS.body}
-        THEN body_bytes::bigint * 3 + path_bytes::bigint * 3 + 512 ELSE 512 END)
-        OVER (ORDER BY path COLLATE "C", vault_id, id ROWS UNBOUNDED PRECEDING) AS spent
-      FROM candidates
-    ), assessed AS MATERIALIZED (
-      SELECT p.*, CASE WHEN p.spent <= ${scanAllowance} AND p.path_bytes <= ${EXPLAIN_LIMITS.notePath}
-          AND p.body_bytes <= ${EXPLAIN_LIMITS.body} THEN
-          CASE WHEN n.body = '' THEN 0 ELSE regexp_count(n.body, E'\\n')
-            + CASE WHEN right(n.body, 1) = E'\\n' THEN 0 ELSE 1 END END
-          ELSE NULL END AS lines
-      FROM planned p JOIN notes n ON n.id = p.id
-    ), located AS MATERIALIZED (
-      SELECT a.id, a.vault_id, a.path FROM assessed a
-      JOIN notes n ON n.id = a.id
-      WHERE a.lines IS NOT NULL AND EXISTS (
-        SELECT 1 FROM note_links l WHERE l.source_note_id = n.id
-          AND l.start_line > 0 AND l.end_line >= l.start_line AND l.end_line <= a.lines AND ${predicate}
-      )
-    ), selected AS MATERIALIZED (
-      SELECT id, vault_id, path FROM located ORDER BY path COLLATE "C", vault_id, id LIMIT 51
-    ), summary AS (
-      SELECT coalesce(max(CASE WHEN a.spent <= ${scanAllowance} THEN a.spent END), 0)::int AS scanned,
-        (coalesce(bool_or(a.spent > ${scanAllowance}), false) OR (SELECT count(*) FROM discovered) > 256) AS bounded,
-        coalesce(bool_or(a.spent <= ${scanAllowance} AND (a.path_bytes > ${EXPLAIN_LIMITS.notePath} OR a.body_bytes > ${EXPLAIN_LIMITS.body})), false) AS unavailable,
-        coalesce(bool_or(a.lines IS NOT NULL AND NOT EXISTS (SELECT 1 FROM located z WHERE z.id = a.id)), false) AS unlocated
-      FROM assessed a
-    )
-    SELECT s.id, s.vault_id AS "vaultId", summary.scanned, summary.bounded, summary.unavailable, summary.unlocated
-    FROM summary LEFT JOIN selected s ON true ORDER BY s.path COLLATE "C", s.vault_id, s.id`)
-  const summary = rows[0]
-  if (summary) {
-    if (summary.bounded) { data.incomplete = true; data.extra.citationBudget = true }
-    if (summary.unavailable) { data.incomplete = true; data.extra.unavailableCitations = true }
-    if (summary.unlocated) { data.incomplete = true; data.extra.unlocatedCitations = true }
-  }
-  return rows.flatMap((row) => row.id && row.vaultId ? [{ id: row.id, vaultId: row.vaultId }] : [])
+function citationUnknown(data: ExplainData, reason: string): void {
+  data.incomplete = true
+  data.transient = true
+  data.extra[reason] = true
 }
 
-async function citationLinks(tx: Tx, work: ExplainWork, data: ExplainData, predicate: SQL, notes: ExplainNotePresentation[]): Promise<Map<string, CitationLink> | null> {
-  if (!notes.length) return new Map()
-  const bound = notes.length * (EXPLAIN_LIMITS.text + 128)
-  if (!work.canMaterialize(bound) || !work.canVisit(bound)) { data.incomplete = true; data.extra.citationBudget = true; return null }
-  reserve(work, bound)
-  const bounds = sql.join(notes.map((note) => sql`(${note.id}::uuid, ${note.bodyLines}::integer)`), sql`, `)
-  const links = await query<CitationLink>(tx, work, sql`
-    WITH selected AS MATERIALIZED (
-      SELECT DISTINCT ON (n.id) n.id, l.target_path, l.start_line, l.end_line
-      FROM (VALUES ${bounds}) AS bounds(id, lines)
-      JOIN notes n ON n.id = bounds.id
-      JOIN note_links l ON l.source_note_id = n.id
-      WHERE n.deleted_at IS NULL AND l.start_line > 0 AND l.end_line >= l.start_line AND l.end_line <= bounds.lines AND ${predicate}
-      ORDER BY n.id, l.start_line, l.target_path COLLATE "C"
+/** Bound source identities in each vault before testing any link or alias. */
+async function citationSources(tx: Tx, work: ExplainWork, data: ExplainData, vaultIds: readonly string[]): Promise<{ keys: CitationKey[]; complete: boolean }> {
+  if (!vaultIds.length) return { keys: [], complete: true }
+  const perVault = Math.max(1, Math.floor(256 / vaultIds.length))
+  const capacity = vaultIds.length * (perVault + 1) * 128
+  if (!work.canMaterialize(capacity) || !work.canVisit(capacity * 2)) {
+    citationUnknown(data, 'citationBudget')
+    return { keys: [], complete: false }
+  }
+  reserve(work, capacity)
+  work.visit(capacity)
+  const rows = await query<{ id: string; vaultId: string; pathBytes: number }>(tx, work, sql`
+    SELECT k.id, v.id AS "vaultId", k."pathBytes"
+    FROM unnest(${idArray(vaultIds)}) AS v(id)
+    CROSS JOIN LATERAL (
+      SELECT n.id, octet_length(n.path) AS "pathBytes"
+      FROM notes n WHERE n.vault_id = v.id AND n.deleted_at IS NULL
+      ORDER BY n.path COLLATE "C" LIMIT ${perVault + 1}
+    ) k`)
+  let complete = true
+  const counts = new Map<string, number>()
+  const admitted: Array<{ id: string; vaultId: string; pathBytes: number }> = []
+  for (const row of rows) {
+    const count = (counts.get(row.vaultId) ?? 0) + 1
+    counts.set(row.vaultId, count)
+    if (count > perVault) { complete = false; citationUnknown(data, 'citationBudget') }
+    if (row.pathBytes > EXPLAIN_LIMITS.notePath) { complete = false; citationUnknown(data, 'unavailableCitations'); continue }
+    admitted.push(row)
+  }
+  if (!admitted.length) return { keys: [], complete }
+  const pathCapacity = admitted.reduce((sum, row) => sum + row.pathBytes + 128, 0)
+  if (!work.canMaterialize(pathCapacity * 3) || !work.canVisit(pathCapacity * 4)) {
+    citationUnknown(data, 'citationBudget')
+    return { keys: [], complete: false }
+  }
+  work.materialize(pathCapacity * 3)
+  work.visit(pathCapacity * 4)
+  const keys = await query<CitationKey>(tx, work, sql`
+    SELECT n.id, n.vault_id AS "vaultId", n.path
+    FROM notes n WHERE n.id = ANY(${idArray(admitted.map((row) => row.id))})
+    ORDER BY n.path COLLATE "C", n.vault_id, n.id`)
+  return { keys, complete }
+}
+
+/** Bound total indexed link keys after selecting distinct source identities. */
+async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, sources: CitationKey[], targets: string[]): Promise<{ keys: CitationKey[]; links: Map<string, CitationLink> }> {
+  const links = new Map<string, CitationLink>()
+  if (!sources.length || !targets.length) return { keys: [], links }
+  const maxTarget = Math.max(...targets.map((target) => Buffer.byteLength(target)))
+  const pairs = sources.length * targets.length
+  const metadataCapacity = sources.length * 128
+  const probeVisits = pairs * (maxTarget + 96)
+  if (!work.canMaterialize(metadataCapacity) || !work.canVisit(metadataCapacity * 2 + probeVisits)) {
+    citationUnknown(data, 'citationBudget')
+    return { keys: [], links }
+  }
+  work.materialize(metadataCapacity)
+  work.visit(metadataCapacity * 2 + probeVisits)
+  const sortedTargets = [...targets].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)))
+  const targetValues = sql.join(sortedTargets.map((target, index) => sql`(${index}::integer, ${target}::text)`), sql`, `)
+  const metadata = await query<{ id: string; bodyBytes: number }>(tx, work, sql`
+    WITH aliases AS MATERIALIZED (SELECT * FROM (VALUES ${targetValues}) AS a(ordinal, target))
+    SELECT s.id, octet_length(n.body) AS "bodyBytes"
+    FROM unnest(${idArray(sources.map((source) => source.id))}) WITH ORDINALITY AS s(id, position)
+    CROSS JOIN LATERAL (
+      SELECT 1 FROM aliases a
+      CROSS JOIN LATERAL (
+        SELECT 1 FROM note_links l WHERE l.source_note_id = s.id AND l.target_path = a.target LIMIT 1
+      ) hit LIMIT 1
+    ) hit
+    JOIN notes n ON n.id = s.id ORDER BY s.position`)
+  const admitted: string[] = []
+  let bodyWork = 0
+  for (const row of metadata) {
+    if (row.bodyBytes > EXPLAIN_LIMITS.body) { citationUnknown(data, 'unavailableCitations'); continue }
+    const cost = row.bodyBytes * 3 + 512
+    if (bodyWork + cost > 512 * 1024 || !work.canVisit(cost + 384 * 1024)) {
+      citationUnknown(data, 'citationBudget')
+      continue
+    }
+    work.visit(cost)
+    bodyWork += cost
+    admitted.push(row.id)
+  }
+  if (!admitted.length) return { keys: [], links }
+  const perKey = maxTarget * 2 + 384
+  const countKeyCost = maxTarget + 128
+  const contextCapacity = Math.min(51, admitted.length) * (EXPLAIN_LIMITS.text + 128)
+  const secondProbeVisits = admitted.length * targets.length * (maxTarget + 96)
+  let low = 0
+  let high = EXPLAIN_LIMITS.visited
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2)
+    if (work.canMaterialize((middle + 1) * 48 + contextCapacity + 384 * 1024) &&
+        work.canVisit((middle + 1) * (perKey + countKeyCost) + secondProbeVisits * 2 + contextCapacity * 2 + 384 * 1024)) low = middle
+    else high = middle - 1
+  }
+  const rawCapacity = low
+  if (!rawCapacity) {
+    citationUnknown(data, 'citationBudget')
+    return { keys: [], links }
+  }
+  work.visit((rawCapacity + 1) * countKeyCost + secondProbeVisits)
+  const [count] = await query<{ count: number }>(tx, work, sql`
+    WITH aliases AS MATERIALIZED (SELECT * FROM (VALUES ${targetValues}) AS a(ordinal, target))
+    SELECT count(*)::int AS count FROM (
+      SELECT 1 FROM unnest(${idArray(admitted)}) AS s(id) CROSS JOIN aliases a
+      CROSS JOIN LATERAL (
+        SELECT 1 FROM note_links l WHERE l.source_note_id = s.id AND l.target_path = a.target
+        ORDER BY l.start_line LIMIT ${rawCapacity + 1}
+      ) l LIMIT ${rawCapacity + 1}
+    ) bounded`)
+  const rawLimit = Math.min(count?.count ?? 0, rawCapacity)
+  if ((count?.count ?? 0) > rawCapacity) citationUnknown(data, 'citationBudget')
+  if (!rawLimit) return { keys: [], links }
+  work.materialize(rawLimit * 48 + contextCapacity)
+  work.visit(rawLimit * perKey + secondProbeVisits + contextCapacity * 2)
+  const rows = await query<{ id: string | null; startLine: number | null; endLine: number | null; context: string | null; unsafe: boolean; unlocated: boolean }>(tx, work, sql`
+    WITH source_keys AS MATERIALIZED (
+      SELECT id, position FROM unnest(${idArray(admitted)}) WITH ORDINALITY AS s(id, position)
+    ), aliases AS MATERIALIZED (SELECT * FROM (VALUES ${targetValues}) AS a(ordinal, target)),
+    raw AS MATERIALIZED (
+      SELECT s.id, a.ordinal, l.start_line, l.end_line, row_number() OVER () AS n
+      FROM source_keys s CROSS JOIN aliases a
+      CROSS JOIN LATERAL (
+        SELECT start_line, end_line FROM note_links l
+        WHERE l.source_note_id = s.id AND l.target_path = a.target
+        ORDER BY l.start_line LIMIT ${rawLimit}
+      ) l LIMIT ${rawLimit}
+    ), assessed AS MATERIALIZED (
+      SELECT s.id, CASE WHEN n.body = '' THEN 0 ELSE regexp_count(n.body, E'\\n')
+        + CASE WHEN right(n.body, 1) = E'\\n' THEN 0 ELSE 1 END END AS lines
+      FROM source_keys s JOIN notes n ON n.id = s.id
+    ), located AS MATERIALIZED (
+      SELECT DISTINCT ON (a.id) a.id, r.ordinal, r.start_line, r.end_line
+      FROM assessed a JOIN raw r ON r.id = a.id
+      WHERE r.start_line > 0 AND r.end_line >= r.start_line AND r.end_line <= a.lines
+      ORDER BY a.id, r.start_line, r.ordinal
+    ), selected AS MATERIALIZED (
+      SELECT z.* FROM located z JOIN source_keys s ON s.id = z.id
+      ORDER BY s.position LIMIT 51
+    ), summary AS (
+      SELECT coalesce(bool_or(z.id IS NULL), false) AS unlocated
+      FROM assessed a LEFT JOIN located z ON z.id = a.id
     )
-    SELECT s.id, s.start_line AS "startLine", s.end_line AS "endLine",
+    SELECT z.id, z.start_line AS "startLine", z.end_line AS "endLine",
       CASE WHEN octet_length(l.context) <= ${EXPLAIN_LIMITS.text} THEN l.context END AS context,
-      coalesce(octet_length(l.context) > ${EXPLAIN_LIMITS.text}, false) AS unsafe
-    FROM selected s JOIN note_links l ON l.source_note_id = s.id AND l.target_path = s.target_path AND l.start_line = s.start_line`)
-  return new Map(links.map((link) => [link.id, link]))
+      coalesce(octet_length(l.context) > ${EXPLAIN_LIMITS.text}, false) AS unsafe,
+      summary.unlocated
+    FROM summary LEFT JOIN selected z ON true
+    LEFT JOIN aliases a ON a.ordinal = z.ordinal
+    LEFT JOIN note_links l ON l.source_note_id = z.id AND l.target_path = a.target AND l.start_line = z.start_line`)
+  const summary = rows[0]
+  if (summary?.unlocated) citationUnknown(data, 'unlocatedCitations')
+  for (const row of rows) if (row.id && row.startLine !== null && row.endLine !== null)
+    links.set(row.id, { id: row.id, startLine: row.startLine, endLine: row.endLine, context: row.context, unsafe: row.unsafe })
+  return { keys: sources.filter((source) => links.has(source.id)), links }
 }
 
 function targetFailure(failure: ExplainNoteFailure | undefined): never {
@@ -444,7 +525,7 @@ function targetFailure(failure: ExplainNoteFailure | undefined): never {
   explainUnavailable(failure.what)
 }
 
-async function addCitations(tx: Tx, work: ExplainWork, data: ExplainData, keys: CitationKey[], predicate: SQL, targetUpdated: Date): Promise<void> {
+async function addCitations(tx: Tx, work: ExplainWork, data: ExplainData, keys: CitationKey[], links: Map<string, CitationLink>, targetUpdated: Date): Promise<void> {
   if (keys.length > EXPLAIN_LIMITS.citations) {
     data.incomplete = true
     data.extra.citationOverflow = true
@@ -453,14 +534,11 @@ async function addCitations(tx: Tx, work: ExplainWork, data: ExplainData, keys: 
   if (!selected.length) return
   const metadataBound = selected.length * 1536
   if (!work.canMaterialize(metadataBound) || !work.canVisit(metadataBound)) {
-    data.incomplete = true
+    citationUnknown(data, 'citationBudget')
     data.extra.unavailableCitations = selected.length
-    data.extra.citationBudget = true
     return
   }
   const loaded = await loadExplainNotePresentations(tx, selected, work)
-  const links = await citationLinks(tx, work, data, predicate, [...loaded.notes.values()])
-  if (!links) { data.extra.unavailableCitations = selected.length; return }
   let unavailable = 0
   let unlocated = 0
   for (const key of selected) {
@@ -486,30 +564,29 @@ async function addCitations(tx: Tx, work: ExplainWork, data: ExplainData, keys: 
   }
   if (unavailable) data.extra.unavailableCitations = Number(data.extra.unavailableCitations ?? 0) + unavailable
   if (unlocated) data.extra.unlocatedCitations = Number(data.extra.unlocatedCitations ?? 0) + unlocated
-  if (unavailable || unlocated) data.incomplete = true
+  if (unavailable || unlocated) { data.incomplete = true; data.transient = true }
 }
 
 async function codeCitations(tx: Tx, work: ExplainWork, data: ExplainData, repositoryId: string, file: FileSnapshot, vaultIds: readonly string[]): Promise<void> {
-  if (!work.canMaterialize(EXPLAIN_LIMITS.text + 64) || !work.canVisit(EXPLAIN_LIMITS.text + 64)) { data.incomplete = true; data.extra.citationBudget = true; return }
+  if (!work.canMaterialize(EXPLAIN_LIMITS.text + 64) || !work.canVisit(EXPLAIN_LIMITS.text + 64)) { citationUnknown(data, 'citationBudget'); return }
   reserve(work, EXPLAIN_LIMITS.text + 64)
   const [repository] = await query<{ name: string | null; tooLarge: boolean }>(tx, work, sql`
     SELECT CASE WHEN octet_length(name) <= ${EXPLAIN_LIMITS.text} THEN name END AS name,
       octet_length(name) > ${EXPLAIN_LIMITS.text} AS "tooLarge"
     FROM repositories WHERE id = ${repositoryId}`)
   if (!repository) throw new McpToolError('NOT_FOUND', 'repository not found')
-  if (repository.tooLarge || repository.name === null) { data.incomplete = true; data.extra.unavailableCitations = true; return }
+  if (repository.tooLarge || repository.name === null) { citationUnknown(data, 'unavailableCitations'); return }
   const bound = 8 * (file.path.length * 3 + repository.name.length * 3 + 128)
-  if (!work.canMaterialize(bound) || !work.canVisit(bound)) { data.incomplete = true; data.extra.citationBudget = true; return }
+  if (!work.canMaterialize(bound) || !work.canVisit(bound)) { citationUnknown(data, 'citationBudget'); return }
   reserve(work, bound)
   const resolvable = new Map([[repository.name, repositoryId]])
   const targets = ['repo', 'code']
     .flatMap((scheme) => [repository.name!, repositoryId].flatMap((name) => [`${scheme}:${name}/${file.path}`, `${scheme}:${name}:${file.path}`]))
     .filter((value) => repoLinkTarget(value, resolvable, [repositoryId])?.path === file.path)
   if (!targets.length) return
-  const targetArray = sql`ARRAY[${sql.join(targets.map((value) => sql`${value}`), sql`, `)}]::text[]`
-  const predicate = sql`n.vault_id = ANY(${idArray(vaultIds)}) AND l.target_path = ANY(${targetArray})`
-  const keys = await citationKeys(tx, work, data, predicate)
-  await addCitations(tx, work, data, keys, predicate, new Date(file.updated))
+  const sources = await citationSources(tx, work, data, vaultIds)
+  const found = await citationKeys(tx, work, data, sources.keys, targets)
+  await addCitations(tx, work, data, found.keys, found.links, new Date(file.updated))
 }
 
 export async function loadNoteExplanation(vaultId: string, canonicalPath: string, work: ExplainWork): Promise<ExplainData> {
@@ -527,27 +604,28 @@ export async function loadNoteExplanation(vaultId: string, canonicalPath: string
     data.target = { id: target.id, at: location(target.path, 1, target.lines), source: target.source }
 
     const aliasBound = 8 * (canonicalPath.length * 3 + 16)
-    if (!work.canMaterialize(aliasBound) || !work.canVisit(aliasBound)) { data.incomplete = true; data.extra.citationBudget = true; return data }
+    if (!work.canMaterialize(aliasBound) || !work.canVisit(aliasBound)) { citationUnknown(data, 'citationBudget'); return data }
     reserve(work, aliasBound)
     const aliases = linkTargetsOf(canonicalPath)
-    const targetArray = sql`ARRAY[${sql.join(aliases.map((alias) => sql`${alias}`), sql`, `)}]::text[]`
-    const clean = sql`regexp_replace(regexp_replace(a.alias, '^/', ''), '\\.md$', '')`
-    const [longPath] = await query<{ exists: boolean }>(tx, work, sql`
-      SELECT EXISTS (SELECT 1 FROM notes p WHERE p.vault_id = ${vaultId} AND p.deleted_at IS NULL
-        AND octet_length(p.path) > ${EXPLAIN_LIMITS.notePath}) AS exists`)
-    if (longPath?.exists) { data.incomplete = true; data.extra.unavailableAliases = true }
-    const resolved = await query<{ alias: string }>(tx, work, sql`
-      SELECT a.alias FROM unnest(${targetArray}) AS a(alias)
-      WHERE ${longPath?.exists ? sql`${clean} = ${canonicalPath} AND` : sql``}
-        (SELECT p.path FROM notes p WHERE p.vault_id = ${vaultId} AND p.deleted_at IS NULL
-          AND CASE WHEN octet_length(p.path) <= ${EXPLAIN_LIMITS.notePath} THEN
-            (p.path = ${clean} OR CASE WHEN position('/' in p.path) > 0 THEN substr(p.path, position('/' in p.path) + 1) ELSE p.path END = ${clean})
-            ELSE false END
-          ORDER BY (p.path = ${clean}) DESC, p.path COLLATE "C" DESC LIMIT 1) = ${canonicalPath}`)
-    const resolvedArray = sql`ARRAY[${sql.join(resolved.map(({ alias }) => sql`${alias}`), sql`, `)}]::text[]`
-    const predicate = sql`n.vault_id = ${vaultId} AND n.id <> ${key.id} AND l.target_path = ANY(${resolvedArray})`
-    const keys = await citationKeys(tx, work, data, predicate)
-    await addCitations(tx, work, data, keys, predicate, target.updatedAt)
+    const sources = await citationSources(tx, work, data, [vaultId])
+    const aliasVisits = aliases.length * sources.keys.reduce((sum, source) => sum + Buffer.byteLength(source.path) * 3 + 64, 0)
+    const canResolve = sources.complete && work.canVisit(aliasVisits)
+    if (canResolve) work.visit(aliasVisits)
+    else citationUnknown(data, 'unavailableAliases')
+    const resolved = aliases.filter((alias) => {
+      const clean = alias.replace(/^\//, '').replace(/\.md$/, '')
+      if (clean === canonicalPath) return true
+      if (!canResolve) return false
+      const exact = sources.keys.find((source) => source.path === clean)
+      if (exact) return exact.path === canonicalPath
+      let match: CitationKey | undefined
+      for (const source of sources.keys) {
+        if (source.path.slice(source.path.indexOf('/') + 1) === clean) match = source
+      }
+      return match?.path === canonicalPath
+    })
+    const found = await citationKeys(tx, work, data, sources.keys.filter((source) => source.id !== key.id), resolved)
+    await addCitations(tx, work, data, found.keys, found.links, target.updatedAt)
     return data
   }, { isolationLevel: 'repeatable read', accessMode: 'read only' }).catch(dataFailure)
 }
