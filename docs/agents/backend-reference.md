@@ -2925,22 +2925,46 @@ UI hides `+ Save view` and `Delete` from users these rules refuse.
     `path`): a list that pages ends its page (response.ts `fill`), so were they
     paged they would hide the definitions. The sections fit the budget by the
     ladder; no ranking or response code is shared with `search`.
-  - `find_symbols` with `refs: "explain"` (#675, `mcp/explain.ts`, data in
-    `repositories/explain.ts`) composes the code questions with the notes that
-    cite the definition's file in one answer: the definition (`symbol`, `at:
-    path#La-Lb`, declaration line, the head's `commit`/`tree`), `callers`
-    (`codeSites`, member guesses left out), `tests` and `cites`, three
-    `ranked` sections the ladder packs. `cites` computes up to 50 distinct
-    readable note candidates for literal result filtering and lists the first
-    five, one location per note. Repeated links cannot crowd out another note.
-    Supported `repo:`/`code:` spellings resolve before selection, in deterministic
-    note-path/vault/link order; context/frontmatter load only after that bound.
-    The link's lines become whole-file note locations. Item-level compaction
-    retains `vault` so equal paths in different vaults stay distinguishable;
-    count groups retain vault identity too. Account tokens use
-    `listAccessibleVaults`, pinned tokens see no notes. `fresh` remains note
-    `updated_at` >= file `updated_at`. The MCP-only `explain`
-    value is not in `REFS`, so the REST `code-refs` route does not take it.
+  - `find_symbols` with `refs: "explain"` (#675) composes a symbol, file range
+    or note target with its inbound references. Code accepts names/ids, legacy
+    `path:line`, inclusive `path:L1-L20`/`path:1-20`, open ends and
+    `path#L1-L20`. `refs: "at"` still accepts only its existing `path:line`.
+    A vault pin or explicit `vaultId` selects a canonical note path instead;
+    note targets do not accept code selectors, overlays or `everywhere`.
+    Ordinary account-wide symbol search is unchanged. Code explanations need
+    one repository and reject `everywhere` even with explicit `repositoryId`.
+    Range membership includes every overlapping nested/overloaded definition:
+    50 computed definitions feed one inbound caller/test union before global
+    6/4 computed and 5/3 displayed caps. Five definitions display.
+    `cites` computes 50 distinct readable notes, displays five, and resolves
+    aliases/usable locations before that cap; repeated links cannot crowd out
+    another note. Note backlinks stay in the target vault, even for an account.
+    Every item-level form retains its source identity: repository/path/full
+    UTF-8 SHA256/indexed tree for code; vault/path/immutable note id/decimal
+    seq/canonical-render SHA256/`okf-render-v1` for notes. These are API-rendered
+    note coordinates, not a claim about adopted physical formatting. Count
+    summaries are not citations. `lastSyncCommit` is a hint, not coordinate
+    authority. Legacy file fallbacks cite the actual whole-file span; an empty
+    file stays explicitly unlocated. Pending extraction refuses the target.
+    All note disclosures now also require callable `read_note` and live vault
+    access: a denied direct note is refused; code still answers but omits the
+    entire note section, lookups, counts and dependencies. Repository pins
+    disclose no notes. `fresh` remains relative edit timestamps, not semantic
+    truth or source-version equality.
+    Compound admission is bounded: code1MiB, note body64KiB, canonical note96KiB,
+    each uncompressed frontmatter datum2KiB (256 nodes, depth16,64 keys/map,
+    key128B/string1024B), note path512B/code path4096B,256 resources,
+    aggregate2MiB materialization and2MiB repeated processing,16 data/4
+    permission statements; source statements time out at1000ms without retry.
+    Known violations are `TOO_LARGE`/`rule:size-exceeded`. Compressed, unsupported
+    numeric/presentation or unprovable canonical bounds are nonretryable
+    `CONFLICT`/`rule:presentation-unavailable`, not proof of oversize.
+    These whole-source admissions also tighten availability of legacy
+    symbol/plain-line requests. Authorized unavailable references are explicit
+    incompleteness, never invented locations. Unknown presentation eligibility
+    cannot issue a durable snapshot/cursor; bounded positive snapshots remain
+    valid under unchanged logical authorization/identity. The MCP-only explain
+    value is not a REST `code-refs` mode.
   - `find_symbols` with `overlay` (#676, `mcp/overlay.ts` over
     `repositories/overlay.ts`) answers on base + overlay without writing:
     `parseOverlay` reads a `git diff --no-renames` (200 KB, 50 files;
@@ -3149,9 +3173,12 @@ UI hides `+ Save view` and `Delete` from users these rules refuse.
     cap, and `find_symbols refs` scans only the first `limit` rows (at
     most 50) of that set (`more: true` says so). Graph sections likewise
     cover the graph computation's existing caps and the edges it
-    computed, not an unbounded database snapshot. `find_symbols
-    refs:explain` also keys the account's readable citing vaults. Empty
-    or overlong literal filters fail strict arguments.
+    computed, not an unbounded database snapshot. Compound explanations key
+    their complete authorized repository/citation-vault set (a note target:
+    its vault only), with permission checks before discovery and after
+    rendering. First-page and continuation source/presentation races refuse;
+    other tools retain their existing first-page policy. Empty or overlong
+    literal filters fail strict arguments.
 
     `graph` with `grep` filters the whole computed node ranking before
     `limit` bounds what is shown, so `filter.sections.nodes.scanned`

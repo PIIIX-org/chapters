@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance } from 'fastify'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
@@ -7,6 +8,7 @@ import { resetRateLimits } from '../src/mcp/rate-limit.js'
 import { syncRepositoryFiles } from '../src/repositories/store.js'
 import { flushExtraction } from '../src/repositories/extraction-queue.js'
 import { flushEmbeddings } from '../src/search/embedding-queue.js'
+import { flushProjections } from '../src/notes/projector.js'
 import { createActiveUser, loginCookie } from './helpers.js'
 
 const COMMIT = 'abcdef0123456789abcdef0123456789abcdef01'
@@ -14,9 +16,11 @@ let app: FastifyInstance
 let client: Client
 let cookie: string
 
-type Cite = { vault: string; at: string; fresh: string }
+type Cite = { vault: string; at: string; fresh: string; source: { vaultId: string; path: string; id: string; seq: string; sha256: string; format: string } }
 type Answer = {
   cites: Cite[]
+  callers?: Array<{ source: { repositoryId: string; path: string; sha256: string; tree: string } }>
+  tests?: Array<{ source: { repositoryId: string; path: string; sha256: string; tree: string } }>
   filter?: { within: string; sections: Record<string, { scanned: number; matched: number; more: boolean }> }
   truncated: false | { level: string }
 }
@@ -40,6 +44,7 @@ async function vault(name: string, as = cookie): Promise<string> {
 
 async function note(vaultId: string, name: string, body: string, as = cookie): Promise<void> {
   await post(`/api/vaults/${vaultId}/notes`, { type: 'docs', name, body }, as)
+  await flushProjections()
 }
 
 async function explain(repositoryId: string, query: string, budget_tokens = 2_000, grep?: string): Promise<{ text: string; json: Answer }> {
@@ -93,14 +98,13 @@ describe('compound explanation citation provenance', () => {
     expect(text).not.toContain('docs/0-hidden')
   })
 
-  it('retains both vault identities when same-path citations step down to locations', async () => {
+  it('retains qualified sources for every returned row across all three item forms', async () => {
     const name = 'explain-located-citations'
     const files: Record<string, string> = {
       'src/store.ts': 'export function persist(id: string): string {\n  return id\n}\n',
     }
     for (let n = 1; n <= 7; n += 1) {
-      // Long enclosing names make five no-context caller rows exceed 256 tokens.
-      files[`src/h${n}.ts`] = `import { persist } from './store'\nexport function caller${'x'.repeat(192)}${n}(): string {\n  return persist('${n}')\n}\n`
+      files[`src/h${n}.ts`] = `import { persist } from './store'\nexport function caller${'x'.repeat(128)}${n}(): string {\n  return persist('${'y'.repeat(600)}')\n}\n`
     }
     for (let n = 1; n <= 3; n += 1) {
       files[`src/t${n}.test.ts`] = `import { persist } from './store'\ntest('persist', () => {\n  persist('${n}')\n})\n`
@@ -109,10 +113,31 @@ describe('compound explanation citation provenance', () => {
     const vaultIds = [await vault('explain-location-first'), await vault('explain-location-second')]
     for (const vaultId of vaultIds) await note(vaultId, 'same', `Decision: [[repo:${name}/src/store.ts]]\n`)
 
-    const { json } = await explain(repositoryId, 'persist', 256)
-    expect(json.truncated).toMatchObject({ level: 'locations' })
-    expect(json.cites).toEqual(expect.arrayContaining(vaultIds.map((vaultId) => expect.objectContaining({ vault: vaultId, at: expect.stringMatching(/^docs\/same#L\d+/) }))))
-    expect(json.cites).toHaveLength(2)
+    await flushEmbeddings()
+    const seen = new Set<string>()
+    const seenVaults = new Set<string>()
+    for (let budget = 256; budget <= 4096 && (seen.size < 3 || seenVaults.size < 2); budget += 32) {
+      const { json } = await explain(repositoryId, 'persist', budget)
+      const level = json.truncated === false ? 'full' : json.truncated.level
+      if (!['full', 'no_context', 'locations'].includes(level)) continue
+      expect(json.callers?.length).toBeGreaterThan(0)
+      for (const cite of json.cites ?? []) {
+        expect(vaultIds).toContain(cite.vault)
+        expect(cite).toMatchObject({
+          at: expect.stringMatching(/^docs\/same#L\d+/),
+          source: { vaultId: cite.vault, path: 'docs/same', id: expect.stringMatching(/^[0-9a-f-]{36}$/), seq: expect.stringMatching(/^\d+$/), sha256: expect.stringMatching(/^[0-9a-f]{64}$/), format: 'okf-render-v1' },
+        })
+        seenVaults.add(cite.vault)
+      }
+      for (const item of [...(json.callers ?? []), ...(json.tests ?? [])]) {
+        expect(item.source).toMatchObject({ repositoryId, path: expect.stringMatching(/^src\//), sha256: expect.stringMatching(/^[0-9a-f]{64}$/), tree: expect.any(String) })
+        expect(files[item.source.path]).toBeDefined()
+        expect(item.source.sha256).toBe(createHash('sha256').update(files[item.source.path]!).digest('hex'))
+      }
+      seen.add(level)
+    }
+    expect([...seen].sort()).toEqual(['full', 'locations', 'no_context'])
+    expect([...seenVaults].sort()).toEqual([...vaultIds].sort())
   })
 
   it('literal filtering can still select a computed note beyond the five displayed citations', async () => {

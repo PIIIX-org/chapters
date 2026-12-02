@@ -1,109 +1,54 @@
-import { describe, type Row } from '../repositories/code-refs.js'
-import { MAX_DEFINITIONS, SITE_KINDS, codeSites, findDefinitions, isSymbolId, symbolAt, type CodeSite, type Definition } from '../repositories/code-queries.js'
-import { CITATION_ROWS, citationsOf, declarationOf } from '../repositories/explain.js'
-import { bodyStartLine } from '../notes/projector.js'
+import { MAX_DEFINITIONS } from '../repositories/code-queries.js'
+import { loadCodeExplanation, loadNoteExplanation, type ExplainData, type ExplainItem, type ExplainScope } from '../repositories/explain.js'
 import { McpToolError } from './errors.js'
-import { folderOf, location, ranked, type Budgeted, type Ladder } from './response.js'
+import { explainCodeTarget, explainNoteTarget } from './explain-target.js'
+import { ExplainWork } from './explain-work.js'
+import { folderOf, ranked, type Budgeted, type Ladder } from './response.js'
 
-/** Entries of each list of an explanation: the first callers, tests and citing notes are what a question needs. */
-const CALLERS = 5
-const TESTS = 3
-const CITES = 5
-
-/** A site as `refs` shows it. */
-const site = ({ path, line, symbol, kind, confidence, context }: CodeSite): Row => ({
-  at: `${path}:${line}`,
-  ...(symbol !== null ? { in: symbol } : {}),
-  kind,
-  confidence,
-  context,
-})
-
-/** Sites down the ladder: without context, then `path:line`, counted per file. */
-const SITES: Ladder<Row> = {
-  no_context: (r) => ({ ...r, context: undefined }),
-  locations: (r) => r.at,
-  group: (r) => r.at.slice(0, r.at.lastIndexOf(':')),
+/** Item forms retain the source version even when their explanatory text no longer fits. */
+const ITEMS: Ladder<ExplainItem> = {
+  no_context: (row) => ({ ...row, context: undefined, sig: undefined }),
+  locations: (row) => ({
+    id: row.id,
+    at: row.at,
+    source: row.source,
+    ...(row.col === undefined ? {} : { col: row.col }),
+    ...(row.vault === undefined ? {} : { vault: row.vault }),
+    ...(row.fresh === undefined ? {} : { fresh: row.fresh }),
+  }),
+  group: (row) => `${'vaultId' in row.source ? row.source.vaultId : row.source.repositoryId}:${folderOf(row.source.path)}`,
 }
 
-interface Cite {
-  vault: string
-  at: string
-  fresh: 'current' | 'stale'
-  context: string | null
-}
-
-/**
- * `find_symbols` with `refs: "explain"` (#675): where a symbol is, who calls it, which tests use it, which notes
- * cite its file and whether they are still current, in one answer that the response ladder packs into the budget.
- * `query` is a symbol (name or id) or `path:line` (the symbol around the line; the file alone between symbols).
- * `vaultIds` are the vaults the account may read: a repository-pinned token reads none, so has no `cites`.
- * Every location is `path#La-Lb` (a definition, a link in a note's file) or `path:line` (a site), at the `commit`
- * or `tree` in the head. A name with several definitions answers `candidates` only, as the other `refs` do.
- */
+/** One authorized, coherent source computation; output compaction never invents a citation. */
 export async function explainAnswer(
-  repositoryId: string,
+  scope: ExplainScope,
   args: { query: string; kind?: string; path?: string },
-  vaultIds: readonly string[],
-  version: Record<string, unknown>,
+  work: ExplainWork,
 ): Promise<Budgeted> {
-  let definition: Definition | null
-  let filePath: string
-  const lineQuery = /^(.+):(\d+)$/.exec(args.query)
-  if (lineQuery && !isSymbolId(args.query)) {
-    if (args.path !== undefined || args.kind !== undefined) throw new McpToolError('INVALID_ARGUMENT', '`path:line` names its file: `path` and `kind` pick among definitions', { field: args.path !== undefined ? 'path' : 'kind' })
-    filePath = lineQuery[1]!
-    const found = await symbolAt(repositoryId, filePath, Number(lineQuery[2]), { limit: 0, offset: 0 })
-    if (found === null) throw new McpToolError('NOT_FOUND', `no file "${filePath}" in this repository`)
-    definition = found.symbol
+  let data: ExplainData
+  if ('vaultId' in scope) {
+    data = await loadNoteExplanation(scope.vaultId, explainNoteTarget(args.query, work), work)
   } else {
-    const found = await findDefinitions(repositoryId, { ...(isSymbolId(args.query) ? { id: args.query } : { name: args.query }), path: args.path, kind: args.kind })
-    if (found.length > 1) {
-      return {
-        head: { refs: 'explain', ...version, ...(found.length > MAX_DEFINITIONS ? { matches: found.length } : {}) },
-        sections: [ranked({ name: 'candidates', items: found.slice(0, MAX_DEFINITIONS).map(describe), id: (c) => c.id, limit: MAX_DEFINITIONS })],
-      }
+    const target = explainCodeTarget(args.query, work)
+    if (target.kind !== 'symbol' && (args.path !== undefined || args.kind !== undefined)) {
+      throw new McpToolError('INVALID_ARGUMENT', 'a located query names its file: leave out path and kind', { field: args.path !== undefined ? 'path' : 'kind' })
     }
-    if (found.length === 0) throw new McpToolError('NOT_FOUND', `no symbol "${args.query}" is defined here`)
-    definition = found[0]!
-    filePath = definition.path
+    data = await loadCodeExplanation(scope.repositoryId, target, args, scope.vaultIds, work)
   }
-
-  const callers = definition ? await codeSites(repositoryId, definition, SITE_KINDS.callers, { limit: CALLERS + 1, offset: 0 }, false) : []
-  const tests = definition ? await codeSites(repositoryId, definition, SITE_KINDS.tests, { limit: TESTS + 1, offset: 0 }) : []
-  const cited = (await citationsOf(repositoryId, filePath, vaultIds)).slice(0, CITATION_ROWS)
-  const starts = new Map<string, number>()
-  const cites: Cite[] = cited.map((c) => {
-    const key = `${c.vaultId}/${c.path}`
-    if (c.startLine === 0) return { vault: c.vaultId, at: c.path, fresh: c.fresh ? 'current' : 'stale', context: c.context }
-    let start = starts.get(key)
-    if (start === undefined) starts.set(key, (start = bodyStartLine(c)))
-    return { vault: c.vaultId, at: location(c.path, c.startLine + start - 1, c.endLine + start - 1), fresh: c.fresh ? 'current' : 'stale', context: c.context }
-  })
-
-  const declaration = definition ? await declarationOf(definition.id) : null
+  const section = (name: string, items: ExplainItem[], limit: number) =>
+    ranked({ name, items, id: (row) => row.id, limit, whole: !data.incomplete, ladder: ITEMS })
+  const targetName = data.kind === 'note' ? 'note' : data.kind === 'range' ? 'range' : 'symbol'
   return {
-    head: {
-      refs: 'explain',
-      ...version,
-      symbol: definition
-        ? { ...describe(definition), at: location(definition.path, definition.line, definition.endLine), ...(declaration ? { sig: declaration } : {}) }
-        : { at: filePath },
-    },
-    sections: [
-      ranked({ name: 'callers', items: callers.map(site), id: (r) => r.at, limit: CALLERS, ladder: SITES }),
-      ranked({ name: 'tests', items: tests.map(site), id: (r) => r.at, limit: TESTS, ladder: SITES }),
-      ranked({
-        name: 'cites',
-        items: cites,
-        id: (c) => `${c.vault}:${c.at}`,
-        limit: CITES,
-        ladder: {
-          no_context: (c) => ({ ...c, context: undefined }),
-          locations: (c) => ({ vault: c.vault, at: c.at, fresh: c.fresh }),
-          group: (c) => `${c.vault}:${folderOf(c.at.split('#')[0]!)}`,
-        },
-      }),
-    ],
+    head: { refs: 'explain', ...data.extra, ...(data.target === null ? {} : { [targetName]: data.kind === 'empty' ? { ...data.target, empty: true } : data.target }) },
+    sections: data.kind === 'candidates'
+      ? [section('candidates', data.candidates, MAX_DEFINITIONS)]
+      : [
+          ...(data.kind === 'range' ? [section('definitions', data.definitions, 5)] : []),
+          ...(data.kind === 'note' ? [] : [section('callers', data.callers, 5), section('tests', data.tests, 3)]),
+          ...('vaultId' in scope || scope.vaultIds.length > 0 ? [section('cites', data.cites, 5)] : []),
+        ],
+    incomplete: data.incomplete,
+    ...(data.transient ? { transient: true as const } : {}),
+    work,
   }
 }

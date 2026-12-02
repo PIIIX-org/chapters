@@ -311,7 +311,14 @@ async function projectFile(noteId: string): Promise<number | 'gone' | 'moved'> {
     )
     if (outcome === 'adopted' && order) {
       // The file keeps its bytes: its key order becomes the note's (§7 adopt).
-      await tx.execute(sql`UPDATE notes SET frontmatter_src = ${JSON.stringify(order)}::json WHERE id = ${note.id} AND seq = ${seq}`)
+      await tx.execute(sql`
+        WITH changed AS (
+          UPDATE notes SET frontmatter_src = ${JSON.stringify(order)}::json
+          WHERE id = ${note.id} AND seq = ${seq}
+            AND frontmatter_src::text IS DISTINCT FROM ${JSON.stringify(order)}
+          RETURNING vault_id
+        )
+        SELECT index_epoch_queue('vault', ARRAY(SELECT vault_id FROM changed))`)
     }
     await markApplied(tx, note.id, 'file', seq)
     return seq

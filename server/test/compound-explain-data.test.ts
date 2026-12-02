@@ -1,0 +1,239 @@
+import { beforeAll, describe, expect, it } from 'vitest'
+import { createHash } from 'node:crypto'
+import { and, eq, sql } from 'drizzle-orm'
+import { db } from '../src/db/client.js'
+import { blocks, noteLinks, notes, repositories, repositoryFiles, vaults } from '../src/db/schema.js'
+import { EXPLAIN_LIMITS, ExplainWork } from '../src/mcp/explain-work.js'
+import { loadCodeExplanation, loadNoteExplanation } from '../src/repositories/explain.js'
+import { renderNoteFile } from '../src/notes/projector.js'
+import { flushExtraction } from '../src/repositories/extraction-queue.js'
+import { syncRepositoryFiles } from '../src/repositories/store.js'
+import { createActiveUser } from './helpers.js'
+
+let repositoryId: string
+let vaultId: string
+let otherVaultId: string
+
+beforeAll(async () => {
+  const owner = await createActiveUser()
+  const [repo] = await db.insert(repositories).values({ name: 'compound-data', ownerId: owner.id, ingestionMethod: 'agent_push' }).returning()
+  repositoryId = repo!.id
+  const [vault, otherVault] = await db.insert(vaults).values([
+    { name: 'compound-data', ownerId: owner.id },
+    { name: 'compound-data-other', ownerId: owner.id },
+  ]).returning()
+  vaultId = vault!.id
+  otherVaultId = otherVault!.id
+  const [target, local, foreign] = await db.insert(notes).values([
+    { vaultId, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept', title: 'Target' }, body: 'Target\n' },
+    { vaultId, type: 'concept', name: 'local', path: 'docs/local', frontmatter: { type: 'concept', title: 'Local' }, body: 'first\n[[docs/target]]\n' },
+    { vaultId: otherVault!.id, type: 'concept', name: 'foreign', path: 'docs/foreign', frontmatter: { type: 'concept', title: 'Foreign' }, body: '[[docs/target]]\n' },
+  ]).returning()
+  await db.insert(noteLinks).values([
+    { sourceNoteId: target!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 },
+    { sourceNoteId: local!.id, targetPath: 'target', startLine: 0, endLine: 0 },
+    { sourceNoteId: local!.id, targetPath: 'target.md', startLine: 1, endLine: 99 },
+    { sourceNoteId: local!.id, targetPath: 'docs/target', startLine: 2, endLine: 2 },
+    { sourceNoteId: foreign!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 },
+  ])
+  const files = [
+    { path: 'one.txt', content: 'x\n' },
+    { path: 'two.txt', content: 'x\n\n' },
+    { path: 'empty.txt', content: '' },
+    { path: 'functions.ts', content: 'export function first() {}\nexport function second() {}\n' },
+    { path: 'nested.ts', content: 'export class Box {\n  open() {\n    return 1\n  }\n}\n' },
+    { path: 'caller.ts', content: "import { first, second } from './functions'\nfirst(); first(); second()\n" },
+    { path: 'many.ts', content: Array.from({ length: 51 }, (_, i) => `export function f${i}() {}`).join('\n') + '\n' },
+    { path: 'many-caller.ts', content: "import { f49, f50 } from './many'\nf49(); f50()\n" },
+    { path: 'pending.ts', content: 'export function pending() {}\n' },
+    { path: 'oversized-key.ts', content: 'export function sized() {}\n' },
+  ]
+  await syncRepositoryFiles(repositoryId, files, files.map((file) => file.path))
+  await flushExtraction()
+}, 60_000)
+
+const code = (target: Parameters<typeof loadCodeExplanation>[1]) =>
+  loadCodeExplanation(repositoryId, target, {}, [], new ExplainWork())
+
+describe('compound explanation source data', () => {
+  it('uses the actual whole-file span for legacy fallback, including trailing blank lines', async () => {
+    const one = await code({ kind: 'line', path: 'one.txt', line: 999 })
+    const two = await code({ kind: 'line', path: 'two.txt', line: 999 })
+    expect(one.target?.at).toBe('one.txt#L1')
+    expect(two.target?.at).toBe('two.txt#L1-L2')
+    expect(one.target?.source).toMatchObject({ repositoryId, path: 'one.txt', sha256: createHash('sha256').update('x\n').digest('hex') })
+  })
+
+  it('does not invent a location for an empty legacy file', async () => {
+    const result = await code({ kind: 'line', path: 'empty.txt', line: 999 })
+    expect(result.kind).toBe('empty')
+    expect(result.target?.at).toBeUndefined()
+    expect(result.definitions).toEqual([])
+  })
+
+  it('unions inbound sites for every definition and preserves same-line columns', async () => {
+    const result = await code({ kind: 'range', path: 'functions.ts', start: 1, end: 2 })
+    expect(result.definitions).toHaveLength(2)
+    const sites = result.callers.filter((site) => site.at === 'caller.ts:2')
+    expect(sites).toHaveLength(3)
+    expect(new Set(sites.map((site) => site.col)).size).toBe(3)
+    expect(new Set(sites.map((site) => site.id)).size).toBe(3)
+  })
+
+  it('includes both enclosing and nested definitions overlapping the selected line', async () => {
+    const result = await code({ kind: 'range', path: 'nested.ts', start: 3, end: 3 })
+    expect(result.definitions.map((item) => item.name)).toEqual(['Box', 'open'])
+  })
+
+  it('keeps distinct vault identities and does not let repeated links hide other citing notes', async () => {
+    const target = `repo:compound-data/functions.ts`
+    const [first, second] = await db.insert(notes).values([vaultId, otherVaultId].map((id) => ({
+      vaultId: id, type: 'concept', name: 'same', path: 'docs/same',
+      frontmatter: { type: 'concept', title: 'Same' }, body: `[[${target}]]\n[[${target}]]\n`,
+    }))).returning()
+    await db.insert(noteLinks).values([
+      { sourceNoteId: first!.id, targetPath: target, startLine: 1, endLine: 1 },
+      { sourceNoteId: first!.id, targetPath: target, startLine: 2, endLine: 2 },
+      { sourceNoteId: second!.id, targetPath: target, startLine: 1, endLine: 1 },
+    ])
+    const result = await loadCodeExplanation(repositoryId, { kind: 'range', path: 'functions.ts', start: 1, end: 2 }, {}, [vaultId, otherVaultId], new ExplainWork())
+    expect(result.cites).toHaveLength(2)
+    expect(new Set(result.cites.map((item) => 'vaultId' in item.source ? item.source.vaultId : undefined))).toEqual(new Set([vaultId, otherVaultId]))
+    expect(new Set(result.cites.map((item) => item.id))).toEqual(new Set([first!.id, second!.id]))
+  })
+
+  it('bounds distinct definitions before the inbound union and records overflow', async () => {
+    const result = await code({ kind: 'range', path: 'many.ts', start: 1, end: 51 })
+    expect(result.definitions).toHaveLength(50)
+    expect(result.incomplete).toBe(true)
+    expect(result.extra.definitionOverflow).toBe(true)
+    expect(result.candidates).toEqual([])
+    expect(result.callers.filter((site) => site.at === 'many-caller.ts:2')).toHaveLength(1)
+  })
+
+  it('refuses pending extraction rather than attaching old locations to new content', async () => {
+    await db.update(repositoryFiles).set({ extractedHash: null }).where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, 'pending.ts')))
+    await expect(code({ kind: 'range', path: 'pending.ts', start: 1, end: 1 })).rejects.toMatchObject({ code: 'BUSY' })
+  })
+
+  it('rejects a stored symbol name before materializing an oversized key', async () => {
+    const [file] = await db.select({ id: repositoryFiles.id }).from(repositoryFiles)
+      .where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, 'oversized-key.ts')))
+    const [symbol] = await db.select({ id: blocks.id }).from(blocks).where(and(eq(blocks.ownerId, file!.id), eq(blocks.kind, 'symbol')))
+    await db.update(blocks).set({ innerPath: 'x'.repeat(EXPLAIN_LIMITS.text + 1) }).where(eq(blocks.id, symbol!.id))
+    await expect(code({ kind: 'symbol', query: symbol!.id })).rejects.toMatchObject({ code: 'TOO_LARGE', extra: { rule: 'size-exceeded' } })
+  })
+
+  it('refuses when earlier processing leaves insufficient bounded query capacity', async () => {
+    const work = new ExplainWork()
+    work.visit(1_200_000)
+    await expect(loadCodeExplanation(repositoryId, { kind: 'range', path: 'functions.ts', start: 1, end: 2 }, {}, [], work))
+      .rejects.toMatchObject({ code: 'TOO_LARGE', extra: { rule: 'size-exceeded' } })
+  })
+})
+
+
+describe('compound note source data', () => {
+  it('selects a located alias and excludes self and other vaults', async () => {
+    const result = await loadNoteExplanation(vaultId, 'docs/target', new ExplainWork())
+    expect(result.cites).toHaveLength(1)
+    expect(result.cites[0]!.source).toMatchObject({ vaultId, path: 'docs/local', format: 'okf-render-v1' })
+    expect(result.cites[0]!.at).toMatch(/^docs\/local#L[1-9]\d*/)
+  })
+
+  it('bounds distinct citing notes and does not expose the overflow key as an item', async () => {
+    await db.insert(notes).values({ vaultId, type: 'concept', name: 'overflow', path: 'docs/overflow', frontmatter: { type: 'concept', title: 'Overflow' }, body: 'x\n' })
+    const refs = await db.insert(notes).values(Array.from({ length: 51 }, (_, index) => ({
+      vaultId, type: 'concept', name: `source-${index}`, path: `refs/source-${String(index).padStart(2, '0')}`,
+      frontmatter: { type: 'concept', title: `Source ${index}` }, body: '[[docs/overflow]]\n',
+    }))).returning({ id: notes.id })
+    await db.insert(noteLinks).values(refs.map((note) => ({ sourceNoteId: note.id, targetPath: 'docs/overflow', startLine: 1, endLine: 1 })))
+    const result = await loadNoteExplanation(vaultId, 'docs/overflow', new ExplainWork())
+    expect(result.incomplete).toBe(true)
+    expect(result.extra.citationOverflow).toBe(true)
+    expect(result.cites.length).toBeLessThanOrEqual(50)
+    expect(result.candidates).toEqual([])
+    expect(result.cites.some((cite) => cite.id === refs[50]!.id)).toBe(false)
+  })
+
+  it('finds a usable source after more than fifty out-of-body links', async () => {
+    await db.insert(notes).values({ vaultId, type: 'concept', name: 'usable', path: 'docs/usable', frontmatter: { type: 'concept' }, body: 'x\n' })
+    const refs = await db.insert(notes).values(Array.from({ length: 52 }, (_, index) => ({
+      vaultId, type: 'concept', name: `candidate-${index}`, path: `crowd/candidate-${String(index).padStart(2, '0')}`,
+      frontmatter: { type: 'concept' }, body: '[[docs/usable]]\n',
+    }))).returning({ id: notes.id })
+    await db.insert(noteLinks).values(refs.map((note, index) => ({
+      sourceNoteId: note.id, targetPath: 'docs/usable', startLine: 1, endLine: index === 51 ? 1 : 99,
+    })))
+    const result = await loadNoteExplanation(vaultId, 'docs/usable', new ExplainWork())
+    expect(result.cites.map((cite) => cite.id)).toEqual([refs[51]!.id])
+    expect(result.incomplete).toBe(true)
+    expect(result.extra.unlocatedCitations).toBeTruthy()
+  })
+
+  it('hashes the exact canonical presentation and changes identity on recreate', async () => {
+    const frontmatter = { type: 'concept', title: 'Recreated' }
+    const body = 'hello\n'
+    const [first] = await db.insert(notes).values({ vaultId, type: 'concept', name: 'recreated', path: 'docs/recreated', frontmatter, body }).returning()
+    const before = await loadNoteExplanation(vaultId, 'docs/recreated', new ExplainWork())
+    const source = before.target!.source as Record<string, unknown>
+    expect(source).toMatchObject({
+      vaultId, path: 'docs/recreated', id: first!.id, format: 'okf-render-v1',
+      sha256: createHash('sha256').update(renderNoteFile({ frontmatter, frontmatterSrc: null, body })).digest('hex'),
+    })
+    expect(typeof source.seq).toBe('string')
+    await db.execute(sql`UPDATE notes SET frontmatter_src = '{"title":"Recreated","type":"concept"}'::json WHERE id = ${first!.id}`)
+    const reordered = await loadNoteExplanation(vaultId, 'docs/recreated', new ExplainWork())
+    const reorderedSource = reordered.target!.source as Record<string, unknown>
+    expect(reorderedSource.seq).toBe(source.seq)
+    expect(reorderedSource.sha256).not.toBe(source.sha256)
+    await db.delete(notes).where(eq(notes.id, first!.id))
+    const [second] = await db.insert(notes).values({ vaultId, type: 'concept', name: 'recreated', path: 'docs/recreated', frontmatter, body }).returning()
+    const after = await loadNoteExplanation(vaultId, 'docs/recreated', new ExplainWork())
+    expect((after.target!.source as Record<string, unknown>).id).toBe(second!.id)
+    expect(second!.id).not.toBe(first!.id)
+  })
+
+  it('rejects compact JSONB numeric exponent expansion before presentation', async () => {
+    const [note] = await db.insert(notes).values({
+      vaultId, type: 'concept', name: 'numeric', path: 'docs/numeric',
+      frontmatter: { type: 'concept', title: 'Numeric' }, body: 'x\n',
+    }).returning()
+    await db.execute(sql`UPDATE notes SET frontmatter = jsonb_set(frontmatter, '{value}', '1e100000'::jsonb) WHERE id = ${note!.id}`)
+    await expect(loadNoteExplanation(vaultId, 'docs/numeric', new ExplainWork())).rejects.toMatchObject({ code: 'CONFLICT', extra: { rule: 'presentation-unavailable', retryable: false } })
+    await db.execute(sql`UPDATE notes SET frontmatter = jsonb_set(frontmatter, '{value}', '0.0000000000000'::jsonb) WHERE id = ${note!.id}`)
+    await expect(loadNoteExplanation(vaultId, 'docs/numeric', new ExplainWork())).rejects.toMatchObject({ code: 'CONFLICT', extra: { rule: 'presentation-unavailable', retryable: false } })
+  })
+
+  it('bounds raw JSON source without exponent-expanding conversion', async () => {
+    const [note] = await db.insert(notes).values({
+      vaultId, type: 'concept', name: 'raw-numeric', path: 'docs/raw-numeric',
+      frontmatter: { type: 'concept' }, body: 'x\n',
+    }).returning()
+    await db.execute(sql`UPDATE notes SET frontmatter_src = '{"value":1e100000}'::json WHERE id = ${note!.id}`)
+    await expect(loadNoteExplanation(vaultId, 'docs/raw-numeric', new ExplainWork())).rejects.toMatchObject({
+      code: 'CONFLICT', extra: { rule: 'presentation-unavailable', retryable: false },
+    })
+  })
+
+  it('refuses a target when earlier processing exhausted its shared budget', async () => {
+    const work = new ExplainWork()
+    work.visit(EXPLAIN_LIMITS.visited - 1024)
+    await expect(loadNoteExplanation(vaultId, 'docs/target', work)).rejects.toMatchObject({ code: 'TOO_LARGE', extra: { rule: 'size-exceeded' } })
+  })
+
+  it('refuses a known oversized body and treats compressed presentation as unavailable', async () => {
+    const [, compressed] = await db.insert(notes).values([
+      { vaultId, type: 'concept', name: 'large-body', path: 'docs/large-body', frontmatter: { type: 'concept' }, body: 'x'.repeat(65_537) },
+      { vaultId, type: 'concept', name: 'compressed', path: 'docs/compressed', frontmatter: { type: 'concept' }, body: '[[docs/target]]\n' },
+    ]).returning()
+    await expect(loadNoteExplanation(vaultId, 'docs/large-body', new ExplainWork())).rejects.toMatchObject({ code: 'TOO_LARGE', extra: { rule: 'size-exceeded' } })
+    await db.execute(sql`UPDATE notes SET frontmatter_src = ${JSON.stringify({ padding: 'x'.repeat(8192) })}::json WHERE id = ${compressed!.id}`)
+    await expect(loadNoteExplanation(vaultId, 'docs/compressed', new ExplainWork())).rejects.toMatchObject({ code: 'CONFLICT', extra: { rule: 'presentation-unavailable', retryable: false } })
+    await db.insert(noteLinks).values({ sourceNoteId: compressed!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 })
+    const partial = await loadNoteExplanation(vaultId, 'docs/target', new ExplainWork())
+    expect(partial.incomplete).toBe(true)
+    expect(partial.transient).toBe(true)
+    expect(partial.cites.some((cite) => cite.id === compressed!.id)).toBe(false)
+  })
+})

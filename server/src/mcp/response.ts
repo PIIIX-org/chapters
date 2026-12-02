@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { totalLines } from '../text/lines.js'
+import type { ExplainWork } from './explain-work.js'
 
 /**
  * The response envelope of the budgeted MCP tools (#420, #422; ADR-004
@@ -218,6 +219,10 @@ export interface Budgeted {
   snapshot?: string
   /** A filtered computed candidate set does not claim coverage beyond its fetch cap. */
   incomplete?: boolean
+  /** Unknown physical presentation eligibility cannot issue a durable snapshot or cursor. */
+  transient?: true
+  /** Compound source work includes every packing/serialization pass. Never answer data. */
+  work?: ExplainWork
   /** Arguments that would narrow this answer, e.g. `path: "docs"`; shown when something was left out. */
   narrow?: string[]
   /**
@@ -330,17 +335,20 @@ export function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
-const guardOf = (value: string, snapshot?: string) => sha256(snapshot === undefined ? value : `${snapshot}\0${value}`).slice(0, 8)
+const guardOf = (value: string, snapshot?: string, work?: ExplainWork) => {
+  work?.visit((value.length + (snapshot?.length ?? 0) + 1) * 3)
+  return sha256(snapshot === undefined ? value : `${snapshot}\0${value}`).slice(0, 8)
+}
 
 /**
  * The guard of a ranked section's cursor at `p`: the ids before it, and the text of every text section before
  * the ranked one, so a symbols-only `read_file` page is refused once the file changed under it.
  */
-function rankedGuard(sections: readonly Section[], n: number, p: number, snapshot?: string): string {
+function rankedGuard(sections: readonly Section[], n: number, p: number, snapshot?: string, work?: ExplainWork): string {
   const section = sections[n]!
   if (section.kind !== 'ranked') throw new Error(`section ${section.name} is not ranked`)
   const texts = sections.slice(0, n).flatMap((s) => (s.kind === 'text' ? [s.text] : []))
-  return guardOf([...texts, section.items.slice(0, p).map(section.id).join('\n')].join('\0'), snapshot)
+  return guardOf([...texts, section.items.slice(0, p).map(section.id).join('\n')].join('\0'), snapshot, work)
 }
 
 /** `\n`s in `text` before `end`. */
@@ -368,6 +376,7 @@ interface Slot {
 }
 
 function slots(answer: Budgeted, at: CursorAt | null): Slot[] {
+  if (answer.transient && at !== null) throw new CursorError('CURSOR_STALE', 'presentation eligibility is unavailable; start again without a cursor')
   // A cursor names a section; an answer of its head alone (read's `unchanged`, #682) has none to name.
   if (at !== null && at.s >= answer.sections.length) throw invalid('not a position of this answer')
   if (at !== null && answer.snapshot !== undefined && at.h !== answer.snapshot.slice(0, 16)) {
@@ -381,7 +390,7 @@ function slots(answer: Budgeted, at: CursorAt | null): Slot[] {
     if (refOf(section)) return { section, start: 0, avail: [], more: false, limit: 0 }
     const here = at !== null && i === s0
     if (section.kind === 'keyset') {
-      if (here && answer.snapshot !== undefined && at.g !== guardOf('', answer.snapshot)) {
+      if (here && answer.snapshot !== undefined && at.g !== guardOf('', answer.snapshot, answer.work)) {
         throw new CursorError('CURSOR_STALE', 'stale cursor: the result snapshot changed; start again without `cursor`')
       }
       const limit = section.limit ?? Infinity
@@ -390,7 +399,7 @@ function slots(answer: Budgeted, at: CursorAt | null): Slot[] {
     if (section.kind === 'ranked') {
       const start = here ? (typeof at.p === 'number' ? at.p : NaN) : 0
       if (!Number.isSafeInteger(start) || start < 0) throw invalid('not a position of this answer')
-      if (here && (start > section.items.length || at.g !== rankedGuard(answer.sections, i, start, answer.snapshot))) {
+      if (here && (start > section.items.length || at.g !== rankedGuard(answer.sections, i, start, answer.snapshot, answer.work))) {
         throw new CursorError('CURSOR_STALE', `stale cursor: the ${section.name} changed since this cursor was issued; start again without \`cursor\``)
       }
       const limit = section.limit ?? Infinity
@@ -400,7 +409,7 @@ function slots(answer: Budgeted, at: CursorAt | null): Slot[] {
     }
     const start = here ? (typeof at.p === 'number' ? at.p : NaN) : 0
     if (!Number.isSafeInteger(start) || start < 0) throw invalid('not a position of this answer')
-    if (here && (start > section.text.length || at.g !== guardOf(section.text, answer.snapshot))) {
+    if (here && (start > section.text.length || at.g !== guardOf(section.text, answer.snapshot, answer.work))) {
       throw new CursorError('CURSOR_STALE', `stale cursor: the ${section.name} changed since this cursor was issued; start again without \`cursor\``)
     }
     return { section, start, avail: [], more: false, limit: Infinity }
@@ -547,6 +556,11 @@ export interface Rendered {
  */
 const charsOf = (r: Rendered) => r.blocks.reduce((n, block) => n + 1 + block.text.length, r.text.length)
 
+function jsonFor(answer: Budgeted, value: unknown): string {
+  if (answer.work) answer.work.materialize(answer.work.json(value))
+  return JSON.stringify(value)
+}
+
 /**
  * Renders a budgeted answer: `{...head, lines?, ...sections, truncated}`
  * within `budget` tokens. `at` is the cursor's position (null: first page).
@@ -563,6 +577,15 @@ export function render(
   answer: Budgeted,
   ctx: { tool: string; fingerprint: string; budget: number; at: CursorAt | null },
 ): Rendered {
+  const finish = (result: Rendered): Rendered => {
+    if (answer.work) {
+      const bytes = result.blocks.reduce((n, block) => n + block.text.length * 3, result.text.length * 3)
+      // The final JSON is also parsed and sent as matching structuredContent.
+      answer.work.visit(bytes * 4 + 512)
+      answer.work.materialize(bytes * 3 + 512)
+    }
+    return result
+  }
   const plan = slots(answer, ctx.at)
   const maxChars = ctx.budget * 4
   const lists = plan.filter((slot) => slot.start >= 0 && slot.section.kind !== 'text')
@@ -579,7 +602,7 @@ export function render(
     const lengths = plan.map((slot) => new Array<number | undefined>(slot.avail.length))
     const itemLength = (n: number, i: number) => {
       const item = plan[n]!.avail[i] as never
-      return (lengths[n]![i] ??= JSON.stringify(forms[n] ? forms[n](item) : item).length)
+      return (lengths[n]![i] ??= jsonFor(answer, forms[n] ? forms[n](item) : item).length)
     }
     const rendering: Rendering = { ...ctx, level, narrow }
     const aggregate = level === 'counts' || level === 'total'
@@ -596,15 +619,15 @@ export function render(
       reserve += charsOf(out) - maxChars
     }
     const fits = charsOf(out) <= maxChars
-    if (level === 'total' || (level === 'counts' && fits)) return out
+    if (level === 'total' || (level === 'counts' && fits)) return finish(out)
     if (aggregate) continue
     const stop = plan[page.stop]
-    if (!stop || stop.section.kind === 'text') return out
+    if (!stop || stop.section.kind === 'text') return finish(out)
     if (fits) {
       // The list the page stopped in, on a page of its own at this level.
       const alone = plan.map((slot, n) => (n === page.stop ? slot : { ...slot, start: -1 }))
       const solo = fill(alone, maxChars - empty - reserve, itemLength, false)
-      if (!solo.forced && solo.shown[page.stop]! >= Math.min(MIN_ITEMS, stop.avail.length)) return out
+      if (!solo.forced && solo.shown[page.stop]! >= Math.min(MIN_ITEMS, stop.avail.length)) return finish(out)
     }
     if (level === 'full') {
       // Below full, `narrow` first names the budget that shows this page's list at full.
@@ -613,7 +636,7 @@ export function render(
       if (needed <= MAX_BUDGET) narrow = [`budget_tokens: ${needed}`, ...narrow]
     }
   }
-  return out!
+  return finish(out!)
 }
 
 function compose(answer: Budgeted, plan: Slot[], shown: number[], ctx: Rendering): Rendered {
@@ -642,8 +665,11 @@ function compose(answer: Budgeted, plan: Slot[], shown: number[], ctx: Rendering
   const seen: Seen = plan.map(() => false)
   // Every cursor of this answer carries the sections answered by reference, on this page or the first (#683).
   const refs = [...(ctx.at?.r ?? []), ...plan.flatMap((slot, n) => (refOf(slot.section) ? [n] : []))]
-  const cursorOf = (k: CursorJson['k'], g?: string) =>
-    encodeCursor({ v: 1, t: ctx.tool, f: ctx.fingerprint, k, ...(g === undefined ? {} : { g }), ...(answer.snapshot === undefined ? {} : { h: answer.snapshot.slice(0, 16) }), ...(refs.length > 0 ? { r: refs } : {}) })
+  const cursorOf = (k: CursorJson['k'], g?: string) => {
+    const value = { v: 1 as const, t: ctx.tool, f: ctx.fingerprint, k, ...(g === undefined ? {} : { g }), ...(answer.snapshot === undefined ? {} : { h: answer.snapshot.slice(0, 16) }), ...(refs.length > 0 ? { r: refs } : {}) }
+    if (answer.work) answer.work.materialize(answer.work.json(value, 3) * 2)
+    return encodeCursor(value)
+  }
   for (const [n, slot] of plan.entries()) {
     const { section } = slot
     if (ctx.at?.r?.includes(n)) continue
@@ -667,7 +693,7 @@ function compose(answer: Budgeted, plan: Slot[], shown: number[], ctx: Rendering
         counts.shown[section.name] = 0
         counts.total[section.name] = total
         counts.dropped[section.name] = total
-        if (cursor === null && total > 0) cursor = cursorOf({ s: n, p: 0 }, guardOf(section.text, answer.snapshot))
+        if (!answer.transient && cursor === null && total > 0) cursor = cursorOf({ s: n, p: 0 }, guardOf(section.text, answer.snapshot, answer.work))
         anyDropped ||= total > 0
         withheld = true
         continue
@@ -715,8 +741,8 @@ function compose(answer: Budgeted, plan: Slot[], shown: number[], ctx: Rendering
         // The lines this page touches, a split one included.
         if (section.lines && partial && chunk !== '') out.lines = [first, first + totalLines(chunk) - 1]
       }
-      if (cursor === null && !counted && chunk.length < rest.length) {
-        cursor = cursorOf({ s: n, p: slot.start + chunk.length }, guardOf(section.text, answer.snapshot))
+      if (!answer.transient && cursor === null && !counted && chunk.length < rest.length) {
+        cursor = cursorOf({ s: n, p: slot.start + chunk.length }, guardOf(section.text, answer.snapshot, answer.work))
       }
       anyDropped ||= chunk.length < rest.length
       continue
@@ -741,20 +767,20 @@ function compose(answer: Budgeted, plan: Slot[], shown: number[], ctx: Rendering
     anyDropped ||= exact > items.length
     anyMore ||= slot.start >= 0 && slot.more
     // Past a ranked section's `limit` there is no page: a larger `limit` shows more.
-    if (cursor !== null || (exact === items.length && (!slot.more || section.kind === 'ranked')) || slot.start < 0) continue
+    if (answer.transient || cursor !== null || (exact === items.length && (!slot.more || section.kind === 'ranked')) || slot.start < 0) continue
     if (section.kind === 'keyset') {
       const last = items.length - 1
       const p: Resume = last >= 0 ? section.resume(items[last] as never, last) : n === ctx.at?.s ? ctx.at.p : null
-      cursor = cursorOf({ s: n, p }, answer.snapshot === undefined ? undefined : guardOf('', answer.snapshot))
+      cursor = cursorOf({ s: n, p }, answer.snapshot === undefined ? undefined : guardOf('', answer.snapshot, answer.work))
     } else {
       const p = slot.start + items.length
-      cursor = cursorOf({ s: n, p }, rankedGuard(answer.sections, n, p, answer.snapshot))
+      cursor = cursorOf({ s: n, p }, rankedGuard(answer.sections, n, p, answer.snapshot, answer.work))
     }
   }
   for (const [name, value] of values) out[name] = value
   // Below full every item lost its context or more, so the answer is never whole.
-  const whole = cursor === null && !anyDropped && !anyMore && ctx.level === 'full' && !answer.incomplete
+  const whole = cursor === null && !anyDropped && !anyMore && ctx.level === 'full' && !answer.incomplete && !answer.transient
   const truncated: Truncated = whole ? false : { ...counts, level: withheld && ctx.level === 'full' ? 'locations' : ctx.level, cursor, narrow: ctx.narrow }
   out.truncated = truncated
-  return { text: JSON.stringify(out), blocks, truncated, seen }
+  return { text: jsonFor(answer, out), blocks, truncated, seen }
 }
