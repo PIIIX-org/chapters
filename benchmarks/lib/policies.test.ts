@@ -435,3 +435,30 @@ test('elara: a repeated search cursor fails rather than inventing additional evi
   }
   await assert.rejects(runElara('target', [{ path: 'src/b.ts', start: 40, end: 40 }], tools), /repeated result-handle cursor/)
 })
+
+test('elara: clipped first and continuation search pages cannot credit hidden evidence', async () => {
+  const hidden = answer([
+    { resourceType: 'code', path: 'padding.ts', snippet: 'x'.repeat(300) },
+    { resourceType: 'symbol', path: 'src/b.ts', startLine: 40, endLine: 40, snippet: 'export function target() {' },
+  ])
+  for (const continuation of [false, true]) {
+    const tools: ElaraTools = {
+      ...fakeElara([], []),
+      async search(_query, cursor) {
+        const text = continuation && cursor === undefined
+          ? JSON.stringify({ results: [{ path: 'src/a.ts' }], truncated: { cursor: 'second' } })
+          : hidden
+        return { text, ms: 1, ok: true }
+      },
+    }
+    const run = await runElara('target', [{ path: 'src/b.ts', start: 40, end: 40 }], tools, {
+      ...CAPS, perCallChars: 256, maxCalls: continuation ? 2 : 1,
+    })
+    assert.equal(run.episode.allGold, false)
+    assert.equal(run.episode.tokensToGold, null)
+    assert.deepEqual(run.ranking, continuation ? ['src/a.ts'] : [])
+    assert.deepEqual(run.hits, continuation ? [null] : [])
+    assert.equal(run.episode.trace.at(-1)!.truncated, true)
+    assert.equal(run.episode.trace.at(-1)!.tokens, 64)
+  }
+})

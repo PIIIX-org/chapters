@@ -245,7 +245,7 @@ export async function runElara(question: string, gold: readonly LineRange[], too
   do {
     const res = await tools.search(question, searchCursor)
     const { visible, truncated } = ep.clip(res.text)
-    const current = res.ok ? parseJson(res.text) : undefined
+    const current = res.ok && !truncated ? parseJson(visible) : undefined
     if (searchCursor === undefined) parsed = current
     const pageHits = searchHits(current)
     hits.push(...pageHits)
