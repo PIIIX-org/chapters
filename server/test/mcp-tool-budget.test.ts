@@ -109,6 +109,33 @@ describe('tools/list budget per profile (#429)', () => {
     expect(Math.ceil((sizes.writer.tools + sizes.writer.instructions) / 4), 'writer tokens').toBeLessThanOrEqual(BUDGET_TOKENS.writer!)
   })
 
+  it('keeps SDK profile ceilings on account, repository and vault pins', async () => {
+    const vaultId = field(await post('/api/vaults', { name: 'budget-matrix-vault' }), 'id')
+    const repositoryId = field(await post('/api/repositories', { name: 'budget-matrix-repository', ingestionMethod: 'agent_push' }), 'id')
+    const scopes = [{ scope: 'account' }, { scope: 'repository', repositoryId }, { scope: 'vault', vaultId }] as const
+    const measured = []
+    for (const scope of scopes) {
+      for (const profile of ['reader', 'writer', 'admin'] as const) {
+        const client = await connect({ ...scope, name: `budget-matrix-${scope.scope}-${profile}`, access: 'admin', profile })
+        const tools = (await toolsList(client)).length
+        const prompts = client.getServerCapabilities()?.prompts ? JSON.stringify(await client.listPrompts()).length : 0
+        const instructions = (client.getInstructions() ?? '').length
+        const label = `${profile} ${scope.scope}`
+        if (profile === 'reader') {
+          expect(client.getServerCapabilities()?.prompts, label).toBeFalsy()
+          expect(Math.ceil((tools + prompts + instructions) / 4), label).toBeLessThanOrEqual(BUDGET_TOKENS.reader!)
+        } else if (profile === 'writer') {
+          expect(Math.ceil((tools + instructions) / 4), label).toBeLessThanOrEqual(BUDGET_TOKENS.writer!)
+        } else {
+          // Same serialized-character ceiling as mcp-tool-schema.test.ts, not tokens.
+          expect(tools, label).toBeLessThanOrEqual(43_000)
+        }
+        measured.push({ profile, scope: scope.scope, tools, prompts, instructions })
+      }
+    }
+    console.log('SDK scope/profile character components:', JSON.stringify(measured))
+  })
+
   it('reports the minimal useful schemas deliberately excluded by the reader budget (#957)', async () => {
     const client = await connect({ name: 'schema-costs', scope: 'account', access: 'admin', profile: 'reader' })
     resetRateLimits()
