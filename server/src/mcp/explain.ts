@@ -98,7 +98,11 @@ export async function explainAnswer(
         items: cites,
         id: (c) => `${c.vault}:${c.at}`,
         limit: CITES,
-        ladder: { no_context: (c) => ({ ...c, context: undefined }), locations: (c) => `${c.at} ${c.fresh}`, group: (c) => folderOf(c.at.split('#')[0]!) },
+        ladder: {
+          no_context: (c) => ({ ...c, context: undefined }),
+          locations: (c) => ({ vault: c.vault, at: c.at, fresh: c.fresh }),
+          group: (c) => `${c.vault}:${folderOf(c.at.split('#')[0]!)}`,
+        },
       }),
     ],
   }
