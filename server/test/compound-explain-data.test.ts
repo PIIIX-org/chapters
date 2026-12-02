@@ -277,6 +277,35 @@ describe('compound note source data', () => {
     expect(result.incomplete).toBe(false)
   })
 
+  it('omits a partial alias group rather than citing a later link under real shared work exhaustion', async () => {
+    const owner = await createActiveUser()
+    const [vault] = await db.insert(vaults).values({ name: 'partial-source-aliases', ownerId: owner.id }).returning()
+    const early = 'early-evidence [[target]]'
+    const later = '[[docs/target]]'
+    const [, complete, partial] = await db.insert(notes).values([
+      { vaultId: vault!.id, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept' }, body: 'target\n' },
+      { vaultId: vault!.id, type: 'concept', name: 'complete', path: 'docs/a-complete', frontmatter: { type: 'concept' }, body: `${later}\n` },
+      { vaultId: vault!.id, type: 'concept', name: 'partial', path: 'docs/z-partial', frontmatter: { type: 'concept' }, body: `${early}\n${`${later}\n`.repeat(4000)}` },
+    ]).returning()
+    await db.insert(noteLinks).values([
+      { sourceNoteId: complete!.id, targetPath: 'docs/target', startLine: 1, endLine: 1, context: later },
+      { sourceNoteId: partial!.id, targetPath: 'target', startLine: 1, endLine: 1, context: early },
+      ...Array.from({ length: 4000 }, (_, i) => ({
+        sourceNoteId: partial!.id, targetPath: 'docs/target', startLine: i + 2, endLine: i + 2, context: later,
+      })),
+    ])
+    const result = await loadNoteExplanation(vault!.id, 'docs/target', new ExplainWork())
+    const firstLine = bodyStartLine({ frontmatter: { type: 'concept' }, frontmatterSrc: null })
+    expect(result.cites).toEqual(expect.arrayContaining([
+      expect.objectContaining({ id: complete!.id, at: `docs/a-complete#L${firstLine}` }),
+    ]))
+    const bounded = result.cites.find((cite) => cite.id === partial!.id)
+    if (bounded) expect(bounded.at).toBe(`docs/z-partial#L${firstLine}`)
+    expect(result.incomplete).toBe(true)
+    expect(result.transient).toBe(true)
+    expect(result.extra.citationBudget).toBe(true)
+  })
+
 
   it('confines same-path targets and backlinks to each vault independently', async () => {
     for (const [id, path, linkLine] of [

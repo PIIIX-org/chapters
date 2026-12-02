@@ -428,7 +428,7 @@ async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, source
       ) hit LIMIT 1
     ) hit
     JOIN notes n ON n.id = s.id ORDER BY s.position`)
-  const admitted: string[] = []
+  let admitted: string[] = []
   let bodyWork = 0
   for (const row of metadata) {
     if (row.bodyBytes > EXPLAIN_LIMITS.body) { citationUnknown(data, 'unavailableCitations'); continue }
@@ -446,12 +446,13 @@ async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, source
   const countKeyCost = maxTarget + 128
   const contextCapacity = Math.min(51, admitted.length) * (EXPLAIN_LIMITS.text + 128)
   const secondProbeVisits = admitted.length * targets.length * (maxTarget + 96)
+  const completeMetadata = admitted.length * 80
   let low = 0
   let high = EXPLAIN_LIMITS.visited
   while (low < high) {
     const middle = Math.ceil((low + high) / 2)
-    if (work.canMaterialize((middle + 1) * 48 + contextCapacity + 384 * 1024) &&
-        work.canVisit((middle + 1) * (perKey + countKeyCost) + secondProbeVisits * 2 + contextCapacity * 2 + 384 * 1024)) low = middle
+    if (work.canMaterialize((middle + 1) * 80 + contextCapacity + completeMetadata + 384 * 1024) &&
+        work.canVisit((middle + 1) * (perKey + countKeyCost) + secondProbeVisits * 2 + contextCapacity * 2 + completeMetadata * 2 + 384 * 1024)) low = middle
     else high = middle - 1
   }
   const rawCapacity = low
@@ -459,18 +460,33 @@ async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, source
     citationUnknown(data, 'citationBudget')
     return { keys: [], links }
   }
-  work.visit((rawCapacity + 1) * countKeyCost + secondProbeVisits)
-  const [count] = await query<{ count: number }>(tx, work, sql`
-    WITH aliases AS MATERIALIZED (SELECT * FROM (VALUES ${targetValues}) AS a(ordinal, target))
-    SELECT count(*)::int AS count FROM (
-      SELECT 1 FROM unnest(${idArray(admitted)}) AS s(id) CROSS JOIN aliases a
+  work.materialize((rawCapacity + 1) * 32 + completeMetadata)
+  work.visit((rawCapacity + 1) * countKeyCost + secondProbeVisits + completeMetadata * 2)
+  const [count] = await query<{ count: number; completeCount: number; completeIds: string[] }>(tx, work, sql`
+    WITH aliases AS MATERIALIZED (SELECT * FROM (VALUES ${targetValues}) AS a(ordinal, target)),
+    bounded AS MATERIALIZED (
+      SELECT s.id FROM unnest(${idArray(admitted)}) AS s(id)
       CROSS JOIN LATERAL (
-        SELECT 1 FROM note_links l WHERE l.source_note_id = s.id AND l.target_path = a.target
-        ORDER BY l.start_line LIMIT ${rawCapacity + 1}
+        SELECT 1 FROM aliases a
+        CROSS JOIN LATERAL (
+          SELECT 1 FROM note_links l WHERE l.source_note_id = s.id AND l.target_path = a.target
+          ORDER BY l.start_line LIMIT ${rawCapacity + 1}
+        ) l LIMIT ${rawCapacity + 1}
       ) l LIMIT ${rawCapacity + 1}
-    ) bounded`)
-  const rawLimit = Math.min(count?.count ?? 0, rawCapacity)
-  if ((count?.count ?? 0) > rawCapacity) citationUnknown(data, 'citationBudget')
+    ), partial AS MATERIALIZED (
+      SELECT id FROM bounded OFFSET ${rawCapacity} LIMIT 1
+    )
+    SELECT count(*)::int AS count,
+      (count(*) FILTER (WHERE p.id IS NULL OR b.id <> p.id))::int AS "completeCount",
+      coalesce(array_agg(DISTINCT b.id) FILTER (WHERE p.id IS NULL OR b.id <> p.id), ARRAY[]::uuid[]) AS "completeIds"
+    FROM bounded b LEFT JOIN partial p ON true`)
+  const rawLimit = count?.completeCount ?? 0
+  if ((count?.count ?? 0) > rawCapacity) {
+    citationUnknown(data, 'citationBudget')
+    // A source's aliases must all be inspected before choosing its first usable link.
+    const complete = new Set(count!.completeIds)
+    admitted = admitted.filter((id) => complete.has(id))
+  }
   if (!rawLimit) return { keys: [], links }
   work.materialize(rawLimit * 48 + contextCapacity)
   work.visit(rawLimit * perKey + secondProbeVisits + contextCapacity * 2)
