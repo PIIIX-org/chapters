@@ -40,25 +40,40 @@ export class ExplainWork {
   private dataStatements = 0
   private permissionStatements = 0
 
+  private limits = { materialized: EXPLAIN_LIMITS.materialized as number, visited: EXPLAIN_LIMITS.visited as number, nodes: EXPLAIN_LIMITS.nodeVisits as number, permission: EXPLAIN_LIMITS.permissionStatements as number }
+
+  /** Prepay one bounded permission check before protected source work starts. */
+  reservePermission(): ExplainWork {
+    const materialized = 128 * 1024
+    const visited = 512 * 1024
+    const nodes = 4096
+    this.materialize(materialized)
+    this.visit(visited, nodes)
+    this.sql('permission')
+    const reserved = new ExplainWork()
+    reserved.limits = { materialized, visited, nodes, permission: 1 }
+    return reserved
+  }
+
   canMaterialize(bytes: number): boolean {
-    return this.materialized + bytes <= EXPLAIN_LIMITS.materialized
+    return this.materialized + bytes <= this.limits.materialized
   }
 
   canVisit(bytes: number, nodes = 0): boolean {
-    return this.visited + bytes <= EXPLAIN_LIMITS.visited && this.nodes + nodes <= EXPLAIN_LIMITS.nodeVisits
+    return this.visited + bytes <= this.limits.visited && this.nodes + nodes <= this.limits.nodes
   }
 
   materialize(bytes: number): void {
     const total = this.materialized + bytes
-    if (total > EXPLAIN_LIMITS.materialized) explainTooLarge('compound materialized bytes', total, EXPLAIN_LIMITS.materialized)
+    if (total > this.limits.materialized) explainTooLarge('compound materialized bytes', total, this.limits.materialized)
     this.materialized = total
   }
 
   visit(bytes: number, nodes = 0): void {
     const total = this.visited + bytes
     const visits = this.nodes + nodes
-    if (total > EXPLAIN_LIMITS.visited) explainTooLarge('compound processing bytes', total, EXPLAIN_LIMITS.visited)
-    if (visits > EXPLAIN_LIMITS.nodeVisits) explainTooLarge('compound frontmatter node visits', visits, EXPLAIN_LIMITS.nodeVisits)
+    if (total > this.limits.visited) explainTooLarge('compound processing bytes', total, this.limits.visited)
+    if (visits > this.limits.nodes) explainTooLarge('compound frontmatter node visits', visits, this.limits.nodes)
     this.visited = total
     this.nodes = visits
   }
@@ -70,7 +85,7 @@ export class ExplainWork {
       this.dataStatements = total
     } else {
       const total = this.permissionStatements + 1
-      if (total > EXPLAIN_LIMITS.permissionStatements) explainTooLarge('compound permission/epoch statements', total, EXPLAIN_LIMITS.permissionStatements)
+      if (total > this.limits.permission) explainTooLarge('compound permission/epoch statements', total, this.limits.permission)
       this.permissionStatements = total
     }
   }

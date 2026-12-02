@@ -2,10 +2,10 @@ import { beforeAll, describe, expect, it } from 'vitest'
 import { createHash } from 'node:crypto'
 import { and, eq, sql } from 'drizzle-orm'
 import { db } from '../src/db/client.js'
-import { blocks, noteLinks, notes, repositories, repositoryFiles, vaults } from '../src/db/schema.js'
+import { blocks, codeEdges, noteLinks, notes, repositories, repositoryFiles, vaults } from '../src/db/schema.js'
 import { EXPLAIN_LIMITS, ExplainWork } from '../src/mcp/explain-work.js'
 import { loadCodeExplanation, loadNoteExplanation } from '../src/repositories/explain.js'
-import { renderNoteFile } from '../src/notes/projector.js'
+import { bodyStartLine, renderNoteFile } from '../src/notes/projector.js'
 import { flushExtraction } from '../src/repositories/extraction-queue.js'
 import { syncRepositoryFiles } from '../src/repositories/store.js'
 import { createActiveUser } from './helpers.js'
@@ -24,10 +24,11 @@ beforeAll(async () => {
   ]).returning()
   vaultId = vault!.id
   otherVaultId = otherVault!.id
-  const [target, local, foreign] = await db.insert(notes).values([
+  const [target, local, foreign, otherTarget] = await db.insert(notes).values([
     { vaultId, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept', title: 'Target' }, body: 'Target\n' },
     { vaultId, type: 'concept', name: 'local', path: 'docs/local', frontmatter: { type: 'concept', title: 'Local' }, body: 'first\n[[docs/target]]\n' },
     { vaultId: otherVault!.id, type: 'concept', name: 'foreign', path: 'docs/foreign', frontmatter: { type: 'concept', title: 'Foreign' }, body: '[[docs/target]]\n' },
+    { vaultId: otherVault!.id, type: 'concept', name: 'target', path: 'docs/target', frontmatter: { type: 'concept', title: 'Other Target' }, body: 'Other target\n' },
   ]).returning()
   await db.insert(noteLinks).values([
     { sourceNoteId: target!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 },
@@ -35,6 +36,7 @@ beforeAll(async () => {
     { sourceNoteId: local!.id, targetPath: 'target.md', startLine: 1, endLine: 99 },
     { sourceNoteId: local!.id, targetPath: 'docs/target', startLine: 2, endLine: 2 },
     { sourceNoteId: foreign!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 },
+    { sourceNoteId: otherTarget!.id, targetPath: 'docs/target', startLine: 1, endLine: 1 },
   ])
   const files = [
     { path: 'one.txt', content: 'x\n' },
@@ -45,6 +47,9 @@ beforeAll(async () => {
     { path: 'caller.ts', content: "import { first, second } from './functions'\nfirst(); first(); second()\n" },
     { path: 'many.ts', content: Array.from({ length: 51 }, (_, i) => `export function f${i}() {}`).join('\n') + '\n' },
     { path: 'many-caller.ts', content: "import { f49, f50 } from './many'\nf49(); f50()\n" },
+    { path: 'tied.ts', content: Array.from({ length: 51 }, (_, i) => `export function tie${i}() {}`).join('\n') + '\n' },
+    { path: 'union.ts', content: 'export class A { hit() {} }\nexport class B { hit() {} }\n' },
+    { path: 'union-sites.txt', content: 'hit(); hit(); hit(); hit(); hit(); hit(); hit();\n' },
     { path: 'pending.ts', content: 'export function pending() {}\n' },
     { path: 'oversized-key.ts', content: 'export function sized() {}\n' },
   ]
@@ -111,6 +116,44 @@ describe('compound explanation source data', () => {
     expect(result.callers.filter((site) => site.at === 'many-caller.ts:2')).toHaveLength(1)
   })
 
+  it('orders tied definitions by bare name and stable block key before the boundary', async () => {
+    const [file] = await db.select({ id: repositoryFiles.id }).from(repositoryFiles)
+      .where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, 'tied.ts')))
+    const symbols = await db.select({ id: blocks.id, blockId: blocks.blockId }).from(blocks)
+      .where(and(eq(blocks.ownerId, file!.id), eq(blocks.kind, 'symbol')))
+    const sorted = [...symbols].sort((a, b) => a.blockId < b.blockId ? -1 : 1)
+    for (const [index, symbol] of sorted.entries()) {
+      const parent = index === 50 ? 'A' : 'Z'
+      const name = index === 50 ? 'z' : 'a'
+      await db.update(blocks).set({ startLine: 1, endLine: 1, symbolParent: parent, innerPath: `${parent}.${name}` }).where(eq(blocks.id, symbol.id))
+    }
+    const result = await code({ kind: 'range', path: 'tied.ts', start: 1, end: 1 })
+    expect(result.definitions.map((item) => item.name)).toEqual(Array(50).fill('a'))
+    expect(result.definitions.map((item) => item.id)).toEqual(sorted.slice(0, 50).map((symbol) => symbol.id))
+    expect(result.extra.definitionOverflow).toBe(true)
+  })
+
+  it('deduplicates overlapping definition matches before the global caller and test lookahead', async () => {
+    const [file] = await db.select({ id: repositoryFiles.id }).from(repositoryFiles)
+      .where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, 'union-sites.txt')))
+    const rows = ['call', 'test'].flatMap((kind) => Array.from({ length: kind === 'call' ? 7 : 5 }, (_, index) => ({
+      sourceFileId: file!.id, repositoryId, line: 1, col: 1 + index * 7, kind,
+      targetName: 'hit', confidence: 'textual', context: 'hit(); hit(); hit(); hit(); hit(); hit(); hit();',
+    })))
+    await db.insert(codeEdges).values(rows).onConflictDoNothing()
+    const result = await code({ kind: 'range', path: 'union.ts', start: 1, end: 2 })
+    const id = (kind: string, col: number) => createHash('sha256').update(JSON.stringify([
+      repositoryId, file!.id, null, null, null, 'hit', null, null, kind, 1, col,
+    ])).digest('hex')
+    for (const [kind, items, count] of [['call', result.callers, 6], ['test', result.tests, 4]] as const) {
+      expect(items.map((item) => item.col)).toEqual(Array.from({ length: count }, (_, index) => 1 + index * 7))
+      expect(items.map((item) => item.id)).toEqual(Array.from({ length: count }, (_, index) => id(kind, 1 + index * 7)))
+      expect(items.every((item) => item.at === 'union-sites.txt:1')).toBe(true)
+      expect(result.extra[`${kind}Overflow`]).toBe(true)
+      expect(items.some((item) => item.id === id(kind, 1 + count * 7))).toBe(false)
+    }
+  })
+
   it('refuses pending extraction rather than attaching old locations to new content', async () => {
     await db.update(repositoryFiles).set({ extractedHash: null }).where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, 'pending.ts')))
     await expect(code({ kind: 'range', path: 'pending.ts', start: 1, end: 1 })).rejects.toMatchObject({ code: 'BUSY' })
@@ -134,11 +177,30 @@ describe('compound explanation source data', () => {
 
 
 describe('compound note source data', () => {
-  it('selects a located alias and excludes self and other vaults', async () => {
-    const result = await loadNoteExplanation(vaultId, 'docs/target', new ExplainWork())
-    expect(result.cites).toHaveLength(1)
-    expect(result.cites[0]!.source).toMatchObject({ vaultId, path: 'docs/local', format: 'okf-render-v1' })
-    expect(result.cites[0]!.at).toMatch(/^docs\/local#L[1-9]\d*/)
+  it('confines same-path targets and backlinks to each vault independently', async () => {
+    for (const [id, path, linkLine] of [
+      [vaultId, 'docs/local', 2],
+      [otherVaultId, 'docs/foreign', 1],
+    ] as const) {
+      const rows = await db.execute(sql`SELECT id, path, seq::text AS seq, frontmatter,
+        frontmatter_src AS "frontmatterSrc", body FROM notes
+        WHERE vault_id = ${id} AND path IN ('docs/target', ${path})`) as unknown as Array<{
+          id: string; path: string; seq: string; frontmatter: unknown; frontmatterSrc: unknown; body: string
+        }>
+      const target = rows.find((row) => row.path === 'docs/target')!
+      const backlink = rows.find((row) => row.path === path)!
+      const result = await loadNoteExplanation(id, 'docs/target', new ExplainWork())
+      expect(result.target!.source).toEqual({
+        vaultId: id, path: target.path, id: target.id, seq: target.seq, format: 'okf-render-v1',
+        sha256: createHash('sha256').update(renderNoteFile(target)).digest('hex'),
+      })
+      expect(result.cites).toHaveLength(1)
+      expect(result.cites[0]!.source).toEqual({
+        vaultId: id, path, id: backlink.id, seq: backlink.seq, format: 'okf-render-v1',
+        sha256: createHash('sha256').update(renderNoteFile(backlink)).digest('hex'),
+      })
+      expect(result.cites[0]!.at).toBe(`${path}#L${bodyStartLine(backlink) + linkLine - 1}`)
+    }
   })
 
   it('bounds distinct citing notes and does not expose the overflow key as an item', async () => {
@@ -169,6 +231,20 @@ describe('compound note source data', () => {
     expect(result.cites.map((cite) => cite.id)).toEqual([refs[51]!.id])
     expect(result.incomplete).toBe(true)
     expect(result.extra.unlocatedCitations).toBeTruthy()
+  })
+
+  it('marks bounded distinct-note discovery incomplete without admitting its lookahead', async () => {
+    await db.insert(notes).values({ vaultId, type: 'concept', name: 'bounded', path: 'docs/bounded', frontmatter: { type: 'concept' }, body: 'x\n' })
+    const refs = await db.insert(notes).values(Array.from({ length: 257 }, (_, index) => ({
+      vaultId, type: 'concept', name: `bounded-${index}`, path: `bounded/source-${String(index).padStart(3, '0')}`,
+      frontmatter: { type: 'concept' }, body: '[[docs/bounded]]\n',
+    }))).returning({ id: notes.id })
+    await db.insert(noteLinks).values(refs.map((note) => ({ sourceNoteId: note.id, targetPath: 'docs/bounded', startLine: 1, endLine: 1 })))
+    const result = await loadNoteExplanation(vaultId, 'docs/bounded', new ExplainWork())
+    expect(result.incomplete).toBe(true)
+    expect(result.extra.citationBudget).toBe(true)
+    expect(result.extra.citationOverflow).toBe(true)
+    expect(result.cites.some((cite) => cite.id === refs[256]!.id)).toBe(false)
   })
 
   it('hashes the exact canonical presentation and changes identity on recreate', async () => {

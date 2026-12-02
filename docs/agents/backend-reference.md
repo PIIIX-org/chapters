@@ -2951,6 +2951,10 @@ UI hides `+ Save view` and `Delete` from users these rules refuse.
     entire note section, lookups, counts and dependencies. Repository pins
     disclose no notes. `fresh` remains relative edit timestamps, not semantic
     truth or source-version equality.
+    Optional target details follow the budget ladder too. Qualified target
+    identity is never cut: if that minimum cannot fit `budget_tokens`, the
+    compound call returns a typed `TOO_LARGE` refusal instead of an oversized
+    success. The same wire bound applies to continuation pages.
     Compound admission is bounded: code1MiB, note body64KiB, canonical note96KiB,
     each uncompressed frontmatter datum2KiB (256 nodes, depth16,64 keys/map,
     key128B/string1024B), note path512B/code path4096B,256 resources,

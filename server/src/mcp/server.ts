@@ -83,7 +83,7 @@ import { auditVaultConformance } from '../notes/audit.js'
 import { orientAnswer } from './orient.js'
 import { explainAnswer } from './explain.js'
 import { EXPLAIN_LIMITS, ExplainWork, explainTooLarge, explainUnavailable } from './explain-work.js'
-import { compoundPermissions } from './compound-permissions.js'
+import { compoundPermissions, type CompoundRecovery } from './compound-permissions.js'
 import { OVERLAY_SPARE, overlayHits, readOverlay } from './overlay.js'
 import { changedFilesAnswer } from './changes.js'
 import { deleteRepositoryRecord, folderProbe, indexedVersion, listFileBlocks, listFileSymbols, listRepositoryFilesPage, readRepositoryFile, repositoryIndexedVersion } from '../repositories/store.js'
@@ -946,12 +946,15 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
     // The opt-in usage report (#678, usage/recorder.ts) is told what the call resolved and answered; while it is off, nothing.
     registerTool(name, config, withUsage(auth, name, async (raw: unknown, usage: UsageProbe) => {
       let recoveryState: { work: ExplainWork; permission: string; ready: boolean } | undefined
+      let finalGuard: ((failure?: unknown) => Promise<void>) | undefined
+      let finalRecovery: CompoundRecovery | undefined
       const recoverCompoundId = async (kind: 'vault' | 'repository', given: string) => {
         const state = recoveryState!
         const result = await compoundPermissions(auth, state.work, undefined, undefined, {
           kind, given: UUID_PATTERN.test(given) ? given : null,
         })
         if (result.permission !== state.permission) throw new McpToolError('BUSY', 'permissions changed during this call; retry')
+        if (result.recovery?.overflow && !result.recovery.knownAccessible) explainTooLarge('resources', EXPLAIN_LIMITS.resources + 1, EXPLAIN_LIMITS.resources)
         return result.recovery!
       }
       try {
@@ -961,9 +964,13 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
         const compound = name === 'find_symbols' && args.refs === 'explain'
         const noteRoute = name === 'find_symbols' && (auth.connection.scope === 'vault' || args.vaultId !== undefined)
         const work = compound ? new ExplainWork() : undefined
-        const initial = work ? await compoundPermissions(auth, work) : noteRoute && auth.connection.scope !== 'account'
+        const initial = work ? await compoundPermissions(auth, work) : auth.connection.scope !== 'account' &&
+          (noteRoute || typeof args.vaultId === 'string' || typeof args.repositoryId === 'string')
           ? await compoundPermissions(auth, new ExplainWork()) : null
         if (work && initial) recoveryState = { work, permission: initial.permission, ready: false }
+        if (name === 'find_symbols' && !compound && auth.connection.scope === 'vault') {
+          throw new McpToolError('TOOL_NOT_ALLOWED', 'this connection is scoped to a vault, not a repository')
+        }
         if (name === 'find_symbols' && (compound || noteRoute)) {
           if (noteRoute && !callable('read_note', 'vault', 'read', 'reader')) {
             throw new McpToolError('TOOL_NOT_ALLOWED', 'read_note is not callable on this connection')
@@ -1047,6 +1054,23 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
         if (resultResources && at !== null && (before === null || at.h !== before.slice(0, 16))) {
           throw new McpToolError('CURSOR_STALE', 'stale cursor: the result snapshot changed; start again without `cursor`')
         }
+        if (work && resultResources) {
+          const reserved = work.reservePermission()
+          finalGuard = async (failure?: unknown) => {
+            const raw0 = (raw ?? {}) as { vaultId?: unknown; repositoryId?: unknown }
+            const kind = typeof raw0.repositoryId === 'string' ? 'repository' : 'vault'
+            const given = kind === 'repository' ? raw0.repositoryId : raw0.vaultId
+            const recovery = failure instanceof McpToolError && failure.code === 'NOT_FOUND' && auth.connection.scope === 'account' && typeof given === 'string'
+              ? { kind, given: UUID_PATTERN.test(given) ? given : null } as const : undefined
+            const final = await compoundPermissions(auth, reserved, undefined, resultResources, recovery)
+            const after = cacheKey(name, args, resultResources!, final.epochs, caller!)
+            if (before === null || before !== after || final.permission !== initial!.permission) {
+              throw new McpToolError('BUSY', 'the result snapshot changed during this call; retry')
+            }
+            if (final.recovery?.overflow && !final.recovery.knownAccessible) explainTooLarge('resources', EXPLAIN_LIMITS.resources + 1, EXPLAIN_LIMITS.resources)
+            finalRecovery = final.recovery
+          }
+        }
         // A literal result filter always replays the same bounded computed
         // set; its continuation is over filtered rows, not a new SQL page.
         let answer = (await handler(args, scoped, new Page(RESULT_TOOLS[name] && args.grep !== undefined ? null : at), work)) as Budgeted
@@ -1066,26 +1090,29 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
         const budgetTokens = typeof args.budget_tokens === 'number' ? args.budget_tokens : DEFAULT_BUDGET[budget]
         const { text, blocks, truncated, seen } = render(answer, { tool: name, fingerprint, budget: budgetTokens, at })
         await answer.rendered?.(truncated, seen)
-        if (work && resultResources) {
-          const final = await compoundPermissions(auth, work, undefined, resultResources)
-          const after = cacheKey(name, args, resultResources, final.epochs, caller!)
-          if (before === null || before !== after || final.permission !== initial!.permission) {
-            throw new McpToolError('BUSY', 'the result snapshot changed during this call; retry')
-          }
+        if (finalGuard) {
+          const guard = finalGuard
+          finalGuard = undefined
+          await guard()
         }
         return answered(text, blocks)
       } catch (err) {
         // An id the caller cannot see is a missing one (#439); it names the caller's own ids (#1101).
         const raw0 = (raw ?? {}) as { vaultId?: unknown; repositoryId?: unknown; refs?: unknown }
         let failure = err
-        if (err instanceof McpToolError && err.code === 'NOT_FOUND' && auth.connection.scope === 'account') {
+        if (finalGuard) {
+          const guard = finalGuard
+          finalGuard = undefined
+          try { await guard(failure) } catch (error) { failure = error }
+        }
+        if (failure instanceof McpToolError && failure.code === 'NOT_FOUND' && auth.connection.scope === 'account') {
           if (name === 'find_symbols' && raw0.refs === 'explain') {
             if (recoveryState?.ready) {
               const kind = typeof raw0.repositoryId === 'string' ? 'repository' : 'vault'
               const given = kind === 'repository' ? raw0.repositoryId : raw0.vaultId
               if (typeof given === 'string') {
                 try {
-                  const recovery = await recoverCompoundId(kind, given)
+                  const recovery = finalRecovery ?? await recoverCompoundId(kind, given)
                   if (!recovery.knownAccessible) {
                     if (recovery.oversized) explainTooLarge('resource name bytes', EXPLAIN_LIMITS.text + 1, EXPLAIN_LIMITS.text)
                     failure = new McpToolError('NOT_FOUND', 'not found', { suggestions: recovery.suggestions })

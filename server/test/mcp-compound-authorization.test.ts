@@ -4,13 +4,14 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { PostgresJsSession } from 'drizzle-orm/postgres-js/session'
 import { sql } from 'drizzle-orm'
-import { db } from '../src/db/client.js'
+import { db, sql as pg } from '../src/db/client.js'
 import { buildApp } from '../src/app.js'
 import * as cache from '../src/cache/key.js'
 import * as permissions from '../src/mcp/compound-permissions.js'
 import { resetRateLimits } from '../src/mcp/rate-limit.js'
 import { syncRepositoryFiles } from '../src/repositories/store.js'
 import * as explanation from '../src/mcp/explain.js'
+import { EXPLAIN_LIMITS } from '../src/mcp/explain-work.js'
 import { flushEmbeddings } from '../src/search/embedding-queue.js'
 import { flushExtraction } from '../src/repositories/extraction-queue.js'
 import { createActiveUser, loginCookie, toolText } from './helpers.js'
@@ -87,7 +88,9 @@ describe('compound explanation authorization', () => {
       { repositoryId: repo, query: 'alpha', refs: 'explain', everywhere: true },
     ]) expect((await ask(account, args)).text).toMatch(/INVALID_ARGUMENT/)
     expect((await ask(pinnedRepo, { vaultId: vault, query: 'docs/target', refs: 'explain' })).error).toBe(true)
-    expect((await ask(pinnedVault, { query: 'alpha' })).error).toBe(true)
+    for (const args of [{ query: 'alpha' }, { query: 'alpha', repositoryId: repo }, { query: 'alpha', everywhere: true }]) {
+      expect((await ask(pinnedVault, args)).text).toMatch(/TOOL_NOT_ALLOWED/)
+    }
   })
 
   it('suppresses all note disclosures when read_note is not callable', async () => {
@@ -176,6 +179,45 @@ describe('compound explanation authorization', () => {
     }
   })
 
+  it('deduplicates team grants before resource admission without losing later overflow', async () => {
+    const member = await createActiveUser()
+    const session = await loginCookie(app, member.email)
+    const repoShare = await app.inject({ method: 'POST', url: `/api/repositories/${repo}/shares`, headers: { cookie }, body: { granteeType: 'user', granteeId: member.id } })
+    expect(repoShare.statusCode).toBe(200)
+    const teams = await db.execute(sql`INSERT INTO teams (name) SELECT 'compound-team-' || n FROM generate_series(1, 258) n RETURNING id`) as unknown as Array<{ id: string }>
+    const teamIds = teams.map((team) => team.id)
+    let vaultIds: string[] = []
+    try {
+      await db.execute(sql`INSERT INTO team_memberships (team_id, user_id) SELECT id, ${member.id}::uuid FROM unnest(${`{${teamIds.join(',')}}`}::uuid[]) id`)
+      await db.execute(sql`INSERT INTO vault_shares (vault_id, grantee_type, grantee_id, permission)
+        SELECT ${vault}::uuid, 'team', id, 'read' FROM unnest(${`{${teamIds.join(',')}}`}::uuid[]) id`)
+      const guest = await connect({ scope: 'account' }, session)
+      const small = await ask(guest, { repositoryId: repo, query: 'alpha', refs: 'explain', budget_tokens: 4000 })
+      expect(small.error, small.text).toBe(false)
+      expect(small.text).toContain('docs/citation')
+      const hints = await ask(guest, { vaultId: 'not-a-uuid', query: 'docs/target', refs: 'explain' })
+      expect(hints.text).toMatch(/INVALID_ARGUMENT/)
+      expect(hints.text.split(`${vault} (compound auth vault)`)).toHaveLength(2)
+
+      const inserted = await db.execute(sql`
+        INSERT INTO vaults (name, owner_id)
+        SELECT 'compound-team-overflow-' || n, owner_id FROM repositories CROSS JOIN generate_series(1, 256) n
+        WHERE id = ${repo} RETURNING id`) as unknown as Array<{ id: string }>
+      vaultIds = inserted.map((row) => row.id)
+      await db.execute(sql`INSERT INTO vault_shares (vault_id, grantee_type, grantee_id, permission)
+        SELECT id, 'team', ${teamIds[0]}::uuid, 'read' FROM unnest(${`{${vaultIds.join(',')}}`}::uuid[]) id`)
+      const overflow = await ask(guest, { repositoryId: repo, query: 'alpha', refs: 'explain' })
+      expect(overflow.error).toBe(true)
+      expect(overflow.text).toMatch(/TOO_LARGE/)
+      expect(overflow.text).not.toContain('docs/citation')
+    } finally {
+      await db.execute(sql`DELETE FROM vaults WHERE id = ANY(${`{${vaultIds.join(',')}}`}::uuid[])`)
+      await db.execute(sql`DELETE FROM vault_shares WHERE grantee_type = 'team' AND grantee_id = ANY(${`{${teamIds.join(',')}}`}::uuid[])`)
+      await db.execute(sql`DELETE FROM teams WHERE id = ANY(${`{${teamIds.join(',')}}`}::uuid[])`)
+      await app.inject({ method: 'DELETE', url: `/api/repositories/${repo}/shares/${repoShare.json<{ id: string }>().id}`, headers: { cookie } })
+    }
+  })
+
   it('refuses resource overflow before accessing explanation data', async () => {
     const inserted = await db.execute(sql`
       INSERT INTO vaults (name, owner_id)
@@ -196,7 +238,7 @@ describe('compound explanation authorization', () => {
   })
 
   it('keeps ID recovery within the shared four-statement permission budget', async () => {
-    const statements = vi.spyOn(PostgresJsSession.prototype, 'prepareQuery')
+    const statements = vi.spyOn(pg, 'unsafe')
     try {
       for (const [repositoryId, query, expected] of [
         ['bad-id', 'alpha', 2],
@@ -206,11 +248,65 @@ describe('compound explanation authorization', () => {
         statements.mockClear()
         const result = await ask(account, { repositoryId, query, refs: 'explain' })
         expect(result.error).toBe(true)
-        const count = statements.mock.calls.filter(([statement]) => /\bpermission_epoch\b/.test(statement.sql)).length
+        const count = statements.mock.calls.filter(([statement]) => /\bpermission_epoch\b/.test(statement)).length
         expect(count).toBe(expected)
       }
     } finally {
       statements.mockRestore()
+    }
+  })
+
+  it('reauthorizes real oversized and exhausted source failures for shared accounts and pins', async () => {
+    const [note] = await db.execute(sql`SELECT id, body FROM notes WHERE vault_id = ${vault} AND path = 'docs/target'`) as unknown as Array<{ id: string; body: string }>
+    try {
+      for (const failure of ['oversized', 'exhausted'] as const) {
+        await db.execute(sql`UPDATE notes SET body = ${failure === 'oversized' ? 'x'.repeat(65537) : note!.body} WHERE id = ${note!.id}`)
+        for (const scope of ['account', 'vault'] as const) {
+          const member = await createActiveUser()
+          const session = await loginCookie(app, member.email)
+          const share = await app.inject({ method: 'POST', url: `/api/vaults/${vault}/shares`, headers: { cookie }, body: { granteeType: 'user', granteeId: member.id, permission: 'read' } })
+          const guest = await connect(scope === 'vault' ? { scope, vaultId: vault } : { scope }, session)
+          const unchanged = await ask(guest, { vaultId: vault, query: 'docs/target', refs: 'explain' })
+          if (failure === 'oversized') expect(unchanged.text).toMatch(/TOO_LARGE/)
+          else expect(unchanged.error, unchanged.text).toBe(false)
+          const reached = deferred()
+          const gate = deferred()
+          const original = explanation.explainAnswer
+          let sourceFailure: unknown
+          const spy = vi.spyOn(explanation, 'explainAnswer').mockImplementation(async (...args) => {
+            try {
+              const answer = await original(...args)
+              if (failure === 'exhausted') args[2].visit(EXPLAIN_LIMITS.visited)
+              return answer
+            } catch (error) {
+              sourceFailure = error
+              reached.resolve()
+              await gate.promise
+              throw error
+            }
+          })
+          try {
+            const pending = ask(guest, { vaultId: vault, query: 'docs/target', refs: 'explain' })
+            await reached.promise
+            expect(sourceFailure).toMatchObject({ code: 'TOO_LARGE' })
+            await app.inject({ method: 'DELETE', url: `/api/vaults/${vault}/shares/${share.json<{ id: string }>().id}`, headers: { cookie } })
+            gate.resolve()
+            const result = await pending
+            expect(result.error).toBe(true)
+            expect(result.text).toMatch(/TOOL_NOT_ALLOWED|BUSY/)
+            for (const secret of [vault, note!.id, 'docs/target', 'compound auth vault', '65537', 'suggestions']) expect(result.text).not.toContain(secret)
+          } finally {
+            gate.resolve()
+            spy.mockRestore()
+          }
+        }
+        if (failure === 'oversized') {
+          const control = await ask(account, { vaultId: vault, query: 'docs/target', refs: 'explain' })
+          expect(control.text).toMatch(/TOO_LARGE/)
+        }
+      }
+    } finally {
+      await db.execute(sql`UPDATE notes SET body = ${note!.body} WHERE id = ${note!.id}`)
     }
   })
 
@@ -276,21 +372,95 @@ describe('compound explanation authorization', () => {
       const result = await client.callTool({ name: 'graph', arguments: { aggregate: 'none', ...args } })
       return { error: result.isError === true, text: toolText(result.content as unknown[]) }
     }
-    const cases = [[open, { vaultId: vault }], [open, { repositoryId: repo }], [open, { vaultId: vault, repositoryId: repo }], [vaultPin, {}], [repoPin, {}]] as const
-    for (const [client, args] of cases) {
-      const shared = await graph(client, args)
-      expect(shared.error, shared.text).toBe(false)
+    const noteRows = await db.execute(sql`SELECT id FROM notes WHERE vault_id = ${vault} AND deleted_at IS NULL ORDER BY id`) as unknown as Array<{ id: string }>
+    const fileRows = await db.execute(sql`SELECT id FROM repository_files WHERE repository_id = ${repo} ORDER BY id`) as unknown as Array<{ id: string }>
+    const noteIds = noteRows.map((row) => row.id)
+    const fileIds = fileRows.map((row) => row.id)
+    expect(noteIds).toHaveLength(2)
+    expect(fileIds).toHaveLength(1)
+    for (const client of [account, open]) {
+      const omitted = await graph(client, {})
+      expect(omitted.error).toBe(true)
+      expect(omitted.text).toMatch(/INVALID_ARGUMENT/)
     }
-    const otherKind = await graph(vaultPin, { repositoryId: repo })
-    expect(otherKind.error).toBe(true)
-    expect(otherKind.text).not.toContain('compound-auth-repo')
+    const cases = [
+      [account, { vaultId: vault }, noteIds],
+      [account, { repositoryId: repo }, fileIds],
+      [account, { vaultId: vault, repositoryId: repo }, [...noteIds, ...fileIds]],
+      [open, { vaultId: vault }, noteIds],
+      [open, { repositoryId: repo }, fileIds],
+      [open, { vaultId: vault, repositoryId: repo }, [...noteIds, ...fileIds]],
+      [vaultPin, {}, noteIds],
+      [repoPin, {}, fileIds],
+    ] as const
+    for (const [client, args, expected] of cases) {
+      const result = await graph(client, { ...args, budget_tokens: 25000 })
+      expect(result.error, result.text).toBe(false)
+      const content = JSON.parse(result.text) as { nodes: Array<{ id: string }>; edges: Array<{ from: { path: string }; to: { path: string }; relation: string }> }
+      expect(content.nodes.map((node) => node.id).sort()).toEqual([...expected].sort())
+      const links = content.edges.filter((edge) => edge.relation === 'link').map((edge) => [edge.from.path, edge.to.path])
+      expect(links).toEqual(expect.arrayContaining(expected === fileIds ? [] : [['docs/citation', 'docs/target']]))
+      if (expected === fileIds) expect(links).toEqual([])
+      if (expected.length === 3) expect(links).toContainEqual(['docs/citation', 'src/a.ts'])
+    }
+    for (const [client, field, id] of [[vaultPin, 'vaultId', vault], [repoPin, 'repositoryId', repo]] as const) {
+      const omitted = JSON.parse((await graph(client, { budget_tokens: 25000 })).text)
+      const explicit = JSON.parse((await graph(client, { [field]: id, budget_tokens: 25000 })).text)
+      expect({ nodes: omitted.nodes, edges: omitted.edges }).toEqual({ nodes: explicit.nodes, edges: explicit.edges })
+      resetRateLimits()
+      const defaultView = await client.callTool({ name: 'graph', arguments: { budget_tokens: 25000 } })
+      resetRateLimits()
+      const explicitView = await client.callTool({ name: 'graph', arguments: { aggregate: 'community', budget_tokens: 25000 } })
+      expect(defaultView.isError).not.toBe(true)
+      expect(explicitView.isError).not.toBe(true)
+      const defaultContent = JSON.parse(toolText(defaultView.content as unknown[]))
+      const explicitContent = JSON.parse(toolText(explicitView.content as unknown[]))
+      expect({ communities: defaultContent.communities, edges: defaultContent.edges }).toEqual({ communities: explicitContent.communities, edges: explicitContent.edges })
+      for (const otherId of ['not-a-uuid', '00000000-0000-4000-8000-000000000000']) {
+        const mismatch = await graph(client, { [field]: otherId })
+        expect(mismatch.error).toBe(true)
+        expect(mismatch.text).toMatch(/TOOL_NOT_ALLOWED/)
+      }
+    }
+    for (const [client, args] of [[vaultPin, { repositoryId: repo }], [repoPin, { vaultId: vault }]] as const) {
+      const denied = await graph(client, args)
+      expect(denied.error).toBe(true)
+      expect(denied.text).not.toMatch(/docs\/target|src\/a\.ts/)
+    }
+    const stranger = await createActiveUser()
+    const unrelated = await connect({ scope: 'account' }, await loginCookie(app, stranger.email))
+    for (const args of [{ vaultId: vault }, { repositoryId: repo }, { vaultId: 'not-a-uuid' }, { repositoryId: 'not-a-uuid' }]) {
+      const denied = await graph(unrelated, args)
+      expect(denied.error).toBe(true)
+      for (const secret of [vault, repo, ...noteIds, ...fileIds, 'compound auth vault', 'compound-auth-repo']) expect(denied.text).not.toContain(secret)
+    }
     await app.inject({ method: 'DELETE', url: `/api/vaults/${vault}/shares/${vaultShare.json<{ id: string }>().id}`, headers: { cookie } })
     await app.inject({ method: 'DELETE', url: `/api/repositories/${repo}/shares/${repoShare.json<{ id: string }>().id}`, headers: { cookie } })
-    for (const [client, args] of cases) {
+    for (const [client, args] of cases.slice(3)) {
       const revoked = await graph(client, args)
       expect(revoked.error).toBe(true)
       expect(revoked.text).toMatch(/NOT_FOUND|TOOL_NOT_ALLOWED/)
-      expect(revoked.text).not.toMatch(/compound auth vault|compound-auth-repo/)
+      for (const secret of [vault, repo, ...noteIds, ...fileIds, 'compound auth vault', 'compound-auth-repo']) expect(revoked.text).not.toContain(secret)
+      if (client === vaultPin || client === repoPin) expect(revoked.text).not.toMatch(/suggestions/i)
+    }
+    for (const [client, field] of [[vaultPin, 'vaultId'], [repoPin, 'repositoryId']] as const) {
+      const denied = await graph(client, { [field]: 'not-a-uuid' })
+      expect(denied.error).toBe(true)
+      expect(denied.text).toMatch(/TOOL_NOT_ALLOWED/)
+      expect(denied.text).not.toMatch(/suggestions/i)
+      for (const secret of [vault, repo, ...noteIds, ...fileIds, 'compound auth vault', 'compound-auth-repo']) expect(denied.text).not.toContain(secret)
+    }
+    for (const [client, tool, args] of [
+      [vaultPin, 'read_note', { vaultId: 'not-a-uuid', path: 'docs/target' }],
+      [repoPin, 'browse_repository', { repositoryId: 'not-a-uuid' }],
+    ] as const) {
+      resetRateLimits()
+      const result = await client.callTool({ name: tool, arguments: args })
+      const text = toolText(result.content as unknown[])
+      expect(result.isError).toBe(true)
+      expect(text).toMatch(/TOOL_NOT_ALLOWED/)
+      expect(text).not.toMatch(/suggestions/i)
+      for (const secret of [vault, repo, ...noteIds, ...fileIds, 'compound auth vault', 'compound-auth-repo']) expect(text).not.toContain(secret)
     }
   })
 })

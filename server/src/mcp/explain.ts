@@ -38,8 +38,22 @@ export async function explainAnswer(
   const section = (name: string, items: ExplainItem[], limit: number) =>
     ranked({ name, items, id: (row) => row.id, limit, whole: !data.incomplete, ladder: ITEMS })
   const targetName = data.kind === 'note' ? 'note' : data.kind === 'range' ? 'range' : 'symbol'
+  const target = data.target === null ? null : data.kind === 'empty' ? { ...data.target, empty: true } : data.target
   return {
-    head: { refs: 'explain', ...data.extra, ...(data.target === null ? {} : { [targetName]: data.kind === 'empty' ? { ...data.target, empty: true } : data.target }) },
+    head: { refs: 'explain', ...data.extra, ...(target === null ? {} : { [targetName]: target }) },
+    ...(target === null ? {} : {
+      headLadder: {
+        no_context: (head: Record<string, unknown>) => ({ ...head, [targetName]: { ...target, sig: undefined, context: undefined } }),
+        locations: (head: Record<string, unknown>) => ({
+          ...head, tree: undefined, lastSyncCommit: undefined,
+          [targetName]: {
+            id: target.id, at: target.at, source: target.source,
+            ...(target.fallback ? { fallback: true } : {}),
+            ...(data.kind === 'empty' ? { empty: true } : {}),
+          },
+        }),
+      },
+    }),
     sections: data.kind === 'candidates'
       ? [section('candidates', data.candidates, MAX_DEFINITIONS)]
       : [

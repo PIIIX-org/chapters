@@ -227,7 +227,7 @@ export async function loadCodeExplanation(repositoryId: string, target: ExplainC
       const end = target.kind === 'range' ? Math.min(target.end ?? lines, lines) : start
       if (Number.isSafeInteger(start) && start > 0 && start <= lines) {
         keys = await definitionKeys(tx, work, repositoryId, sql`b.owner_id = ${fileKey.id} AND b.start_line <= ${end} AND b.end_line >= ${start}`,
-          target.kind === 'line' ? sql`b.end_line - b.start_line, b.start_line DESC, b.block_id COLLATE "C"` : sql`b.start_line, b.end_line, b.symbol_kind COLLATE "C", b.inner_path COLLATE "C", b.id`)
+          target.kind === 'line' ? sql`b.end_line - b.start_line, b.start_line DESC, b.block_id COLLATE "C"` : sql`b.start_line, b.end_line, ${SYMBOL_NAME} COLLATE "C", b.block_id COLLATE "C"`)
         if (target.kind === 'line') keys = keys.slice(0, 1)
       }
       reserve(work, targetFile.path.length * 3 + 64)
@@ -353,7 +353,7 @@ type CitationLink = { id: string; startLine: number; endLine: number; context: s
 
 /** Select distinct source identities before fetching any note or link payload. */
 async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, predicate: SQL): Promise<CitationKey[]> {
-  const keyBound = 51 * 96 + 32
+  const keyBound = 257 * (EXPLAIN_LIMITS.notePath + 128)
   const scanAllowance = 512 * 1024
   if (!work.canMaterialize(keyBound) || !work.canVisit(keyBound + scanAllowance)) {
     data.incomplete = true
@@ -361,12 +361,19 @@ async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, predic
     return []
   }
   reserve(work, keyBound)
+  work.visit(scanAllowance)
   const rows = await query<{ id: string | null; vaultId: string | null; scanned: number; bounded: boolean; unavailable: boolean; unlocated: boolean }>(tx, work, sql`
-    WITH candidates AS MATERIALIZED (
-      SELECT n.id, n.vault_id, n.path, octet_length(n.path) AS path_bytes, octet_length(n.body) AS body_bytes
-      FROM note_links l JOIN notes n ON n.id = l.source_note_id
-      WHERE n.deleted_at IS NULL AND ${predicate}
-      GROUP BY n.id
+    WITH discovered AS MATERIALIZED (
+      SELECT n.id, n.vault_id, n.path
+      FROM notes n
+      WHERE n.deleted_at IS NULL AND EXISTS (
+        SELECT 1 FROM note_links l WHERE l.source_note_id = n.id AND ${predicate}
+      )
+      ORDER BY n.path COLLATE "C", n.vault_id, n.id LIMIT 257
+    ), candidates AS MATERIALIZED (
+      SELECT d.id, d.vault_id, d.path, octet_length(d.path) AS path_bytes, octet_length(n.body) AS body_bytes
+      FROM discovered d JOIN notes n ON n.id = d.id
+      ORDER BY d.path COLLATE "C", d.vault_id, d.id LIMIT 256
     ), planned AS MATERIALIZED (
       SELECT *, sum(CASE WHEN path_bytes <= ${EXPLAIN_LIMITS.notePath} AND body_bytes <= ${EXPLAIN_LIMITS.body}
         THEN body_bytes::bigint * 3 + path_bytes::bigint * 3 + 512 ELSE 512 END)
@@ -381,15 +388,16 @@ async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, predic
       FROM planned p JOIN notes n ON n.id = p.id
     ), located AS MATERIALIZED (
       SELECT a.id, a.vault_id, a.path FROM assessed a
-      JOIN notes n ON n.id = a.id JOIN note_links l ON l.source_note_id = n.id
-      WHERE a.lines IS NOT NULL AND l.start_line > 0 AND l.end_line >= l.start_line
-        AND l.end_line <= a.lines AND ${predicate}
-      GROUP BY a.id, a.vault_id, a.path
+      JOIN notes n ON n.id = a.id
+      WHERE a.lines IS NOT NULL AND EXISTS (
+        SELECT 1 FROM note_links l WHERE l.source_note_id = n.id
+          AND l.start_line > 0 AND l.end_line >= l.start_line AND l.end_line <= a.lines AND ${predicate}
+      )
     ), selected AS MATERIALIZED (
       SELECT id, vault_id, path FROM located ORDER BY path COLLATE "C", vault_id, id LIMIT 51
     ), summary AS (
       SELECT coalesce(max(CASE WHEN a.spent <= ${scanAllowance} THEN a.spent END), 0)::int AS scanned,
-        coalesce(bool_or(a.spent > ${scanAllowance}), false) AS bounded,
+        (coalesce(bool_or(a.spent > ${scanAllowance}), false) OR (SELECT count(*) FROM discovered) > 256) AS bounded,
         coalesce(bool_or(a.spent <= ${scanAllowance} AND (a.path_bytes > ${EXPLAIN_LIMITS.notePath} OR a.body_bytes > ${EXPLAIN_LIMITS.body})), false) AS unavailable,
         coalesce(bool_or(a.lines IS NOT NULL AND NOT EXISTS (SELECT 1 FROM located z WHERE z.id = a.id)), false) AS unlocated
       FROM assessed a
@@ -398,7 +406,6 @@ async function citationKeys(tx: Tx, work: ExplainWork, data: ExplainData, predic
     FROM summary LEFT JOIN selected s ON true ORDER BY s.path COLLATE "C", s.vault_id, s.id`)
   const summary = rows[0]
   if (summary) {
-    work.visit(summary.scanned)
     if (summary.bounded) { data.incomplete = true; data.extra.citationBudget = true }
     if (summary.unavailable) { data.incomplete = true; data.extra.unavailableCitations = true }
     if (summary.unlocated) { data.incomplete = true; data.extra.unlocatedCitations = true }
@@ -524,19 +531,21 @@ export async function loadNoteExplanation(vaultId: string, canonicalPath: string
     reserve(work, aliasBound)
     const aliases = linkTargetsOf(canonicalPath)
     const targetArray = sql`ARRAY[${sql.join(aliases.map((alias) => sql`${alias}`), sql`, `)}]::text[]`
-    const clean = sql`CASE WHEN octet_length(l.target_path) <= ${EXPLAIN_LIMITS.notePath + 4}
-      THEN regexp_replace(regexp_replace(l.target_path, '^/', ''), '\\.md$', '') END`
+    const clean = sql`regexp_replace(regexp_replace(a.alias, '^/', ''), '\\.md$', '')`
     const [longPath] = await query<{ exists: boolean }>(tx, work, sql`
       SELECT EXISTS (SELECT 1 FROM notes p WHERE p.vault_id = ${vaultId} AND p.deleted_at IS NULL
         AND octet_length(p.path) > ${EXPLAIN_LIMITS.notePath}) AS exists`)
     if (longPath?.exists) { data.incomplete = true; data.extra.unavailableAliases = true }
-    const predicate = sql`n.vault_id = ${vaultId} AND n.id <> ${key.id} AND l.target_path = ANY(${targetArray})
-      AND ${longPath?.exists ? sql`${clean} = ${canonicalPath} AND` : sql``}
-      (SELECT p.path FROM notes p WHERE p.vault_id = ${vaultId} AND p.deleted_at IS NULL
-        AND CASE WHEN octet_length(p.path) <= ${EXPLAIN_LIMITS.notePath} THEN
-          (p.path = ${clean} OR CASE WHEN position('/' in p.path) > 0 THEN substr(p.path, position('/' in p.path) + 1) ELSE p.path END = ${clean})
-          ELSE false END
-        ORDER BY (p.path = ${clean}) DESC, p.path COLLATE \"C\" DESC LIMIT 1) = ${canonicalPath}`
+    const resolved = await query<{ alias: string }>(tx, work, sql`
+      SELECT a.alias FROM unnest(${targetArray}) AS a(alias)
+      WHERE ${longPath?.exists ? sql`${clean} = ${canonicalPath} AND` : sql``}
+        (SELECT p.path FROM notes p WHERE p.vault_id = ${vaultId} AND p.deleted_at IS NULL
+          AND CASE WHEN octet_length(p.path) <= ${EXPLAIN_LIMITS.notePath} THEN
+            (p.path = ${clean} OR CASE WHEN position('/' in p.path) > 0 THEN substr(p.path, position('/' in p.path) + 1) ELSE p.path END = ${clean})
+            ELSE false END
+          ORDER BY (p.path = ${clean}) DESC, p.path COLLATE "C" DESC LIMIT 1) = ${canonicalPath}`)
+    const resolvedArray = sql`ARRAY[${sql.join(resolved.map(({ alias }) => sql`${alias}`), sql`, `)}]::text[]`
+    const predicate = sql`n.vault_id = ${vaultId} AND n.id <> ${key.id} AND l.target_path = ANY(${resolvedArray})`
     const keys = await citationKeys(tx, work, data, predicate)
     await addCitations(tx, work, data, keys, predicate, target.updatedAt)
     return data

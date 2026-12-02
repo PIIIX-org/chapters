@@ -71,6 +71,19 @@ describe('compound work reservations', () => {
     }
   })
 
+  test('prepaid permission work survives exhaustion without adding a fifth statement', () => {
+    const work = new ExplainWork()
+    for (let i = 0; i < 3; i++) work.sql('permission')
+    const reserved = work.reservePermission()
+    expect(() => work.sql('permission')).toThrow(expect.objectContaining({ code: 'TOO_LARGE' }))
+    expect(() => work.visit(EXPLAIN_LIMITS.visited)).toThrow(expect.objectContaining({ code: 'TOO_LARGE' }))
+    reserved.visit(1024)
+    reserved.materialize(1024)
+    reserved.sql('permission')
+    expect(() => reserved.sql('permission')).toThrow(expect.objectContaining({ code: 'TOO_LARGE' }))
+    expect(() => reserved.visit(EXPLAIN_LIMITS.visited)).toThrow(expect.objectContaining({ code: 'TOO_LARGE' }))
+  })
+
   test('unsupported presentation is not mislabeled as proven oversize', () => {
     let failure: unknown
     try { explainUnavailable('compressed metadata') } catch (error) { failure = error }

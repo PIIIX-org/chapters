@@ -128,7 +128,7 @@ describe('tools/list budget per profile (#429)', () => {
           expect(Math.ceil((tools + instructions) / 4), label).toBeLessThanOrEqual(BUDGET_TOKENS.writer!)
         } else {
           // Same serialized-character ceiling as mcp-tool-schema.test.ts, not tokens.
-          expect(tools, label).toBeLessThanOrEqual(43_000)
+          expect(tools, label).toBeLessThan(43_000)
         }
         measured.push({ profile, scope: scope.scope, tools, prompts, instructions })
       }

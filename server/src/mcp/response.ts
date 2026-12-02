@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto'
 import { z } from 'zod'
 import { totalLines } from '../text/lines.js'
-import type { ExplainWork } from './explain-work.js'
+import { explainTooLarge, type ExplainWork } from './explain-work.js'
 
 /**
  * The response envelope of the budgeted MCP tools (#420, #422; ADR-004
@@ -214,6 +214,8 @@ const refOf = (section: Section) => (section.kind === 'keyset' ? undefined : sec
 export interface Budgeted {
   /** Fields shown whole, before the sections. */
   head: Record<string, unknown>
+  /** Optional head detail follows the same item forms; qualified identity is never removed. */
+  headLadder?: Partial<Record<'no_context' | 'locations', (head: Record<string, unknown>) => Record<string, unknown>>>
   sections: Section[]
   /** Scope/content/index/permission version for stateless result handles (#423). Never serialized as answer data. */
   snapshot?: string
@@ -578,6 +580,9 @@ export function render(
   ctx: { tool: string; fingerprint: string; budget: number; at: CursorAt | null },
 ): Rendered {
   const finish = (result: Rendered): Rendered => {
+    if (answer.work && charsOf(result) > ctx.budget * 4) {
+      explainTooLarge('minimum qualified response characters', charsOf(result), ctx.budget * 4)
+    }
     if (answer.work) {
       const bytes = result.blocks.reduce((n, block) => n + block.text.length * 3, result.text.length * 3)
       // The final JSON is also parsed and sent as matching structuredContent.
@@ -590,8 +595,8 @@ export function render(
   const maxChars = ctx.budget * 4
   const lists = plan.filter((slot) => slot.start >= 0 && slot.section.kind !== 'text')
   const levels: Level[] = ['full']
-  if (lists.some((slot) => formOf(slot.section, 'no_context'))) levels.push('no_context')
-  if (lists.some((slot) => formOf(slot.section, 'locations') && formOf(slot.section, 'locations') !== formOf(slot.section, 'no_context'))) {
+  if (answer.headLadder?.no_context || lists.some((slot) => formOf(slot.section, 'no_context'))) levels.push('no_context')
+  if (answer.headLadder?.locations || lists.some((slot) => formOf(slot.section, 'locations') && formOf(slot.section, 'locations') !== formOf(slot.section, 'no_context'))) {
     levels.push('locations')
   }
   if (lists.some((slot) => slot.avail.length > 0)) levels.push('counts', 'total')
@@ -622,7 +627,10 @@ export function render(
     if (level === 'total' || (level === 'counts' && fits)) return finish(out)
     if (aggregate) continue
     const stop = plan[page.stop]
-    if (!stop || stop.section.kind === 'text') return finish(out)
+    if (!stop || stop.section.kind === 'text') {
+      if (fits || !answer.work) return finish(out)
+      continue
+    }
     if (fits) {
       // The list the page stopped in, on a page of its own at this level.
       const alone = plan.map((slot, n) => (n === page.stop ? slot : { ...slot, start: -1 }))
@@ -640,7 +648,9 @@ export function render(
 }
 
 function compose(answer: Budgeted, plan: Slot[], shown: number[], ctx: Rendering): Rendered {
-  const out: Record<string, unknown> = { ...answer.head }
+  const headForm = ctx.level === 'full' ? undefined : ctx.level === 'no_context'
+    ? answer.headLadder?.no_context : answer.headLadder?.locations ?? answer.headLadder?.no_context
+  const out: Record<string, unknown> = { ...(headForm ? headForm(answer.head) : answer.head) }
   const counts = { shown: {} as Record<string, number>, total: {} as Record<string, number | `>${number}`>, dropped: {} as Record<string, number> }
   const aggregate = ctx.level === 'counts' || ctx.level === 'total' ? ctx.level : null
   let cursor: string | null = null
