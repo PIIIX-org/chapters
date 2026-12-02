@@ -13,7 +13,7 @@ import { db } from '../db/client.js'
 import { repoLinkTarget } from '../graph/assemble.js'
 import { blocks, noteLinks, notes, repositories, repositoryFiles } from '../db/schema.js'
 
-/** Citing link rows read for one answer (the first link of each note is kept): more than the section shows, so the answer can say more exist. */
+/** Distinct note candidates computed for result filtering; the answer displays five. */
 export const CITATION_ROWS = 50
 
 export interface Citation {
@@ -40,11 +40,26 @@ export async function citationsOf(repositoryId: string, path: string, vaultIds: 
   const [repo] = await db.select({ name: repositories.name }).from(repositories).where(eq(repositories.id, repositoryId))
   const [file] = await db.select({ updatedAt: repositoryFiles.updatedAt }).from(repositoryFiles).where(and(eq(repositoryFiles.repositoryId, repositoryId), eq(repositoryFiles.path, path)))
   if (!repo || !file) return []
-  // The stored forms a link to this file can have (`repoLinkTarget`, graph/assemble.ts, is the resolver that reads them):
-  // `repo:` or `code:`, the repository's name or id, `/` or `:` before the path. Plain equality on `target_path`, so
-  // `note_links_target_idx` serves it; the resolver then confirms each row, which keeps its rules (case included).
-  const targets = ['repo', 'code'].flatMap((scheme) => [repo.name, repositoryId].flatMap((key) => [`${scheme}:${key}/${path}`, `${scheme}:${key}:${path}`]))
+  // Resolve the bounded set of stored spellings before selecting a note's first link:
+  // a delimiter in a name or path can make one spelling invalid while another resolves.
   const resolvable = new Map([[repo.name, repositoryId]])
+  const targets = ['repo', 'code']
+    .flatMap((scheme) => [repo.name, repositoryId].flatMap((key) => [`${scheme}:${key}/${path}`, `${scheme}:${key}:${path}`]))
+    .filter((target) => repoLinkTarget(target, resolvable, [repositoryId])?.path === path)
+  // Bound distinct notes, not raw links: repeated links in one note must not hide
+  // the next note. Keep only keys in the sort; load context/frontmatter after the limit.
+  const selected = db
+    .selectDistinctOn([sql`${notes.path} COLLATE "C"`, notes.vaultId], {
+      noteId: notes.id,
+      target: noteLinks.targetPath,
+      startLine: noteLinks.startLine,
+    })
+    .from(noteLinks)
+    .innerJoin(notes, eq(notes.id, noteLinks.sourceNoteId))
+    .where(and(inArray(notes.vaultId, [...vaultIds]), isNull(notes.deletedAt), inArray(noteLinks.targetPath, targets)))
+    .orderBy(sql`${notes.path} COLLATE "C"`, notes.vaultId, noteLinks.startLine, sql`${noteLinks.targetPath} COLLATE "C"`)
+    .limit(CITATION_ROWS + 1)
+    .as('selected_citations')
   const rows = await db
     .select({
       vaultId: notes.vaultId,
@@ -55,21 +70,10 @@ export async function citationsOf(repositoryId: string, path: string, vaultIds: 
       startLine: noteLinks.startLine,
       endLine: noteLinks.endLine,
       context: noteLinks.context,
-      target: noteLinks.targetPath,
     })
-    .from(noteLinks)
-    .innerJoin(notes, eq(notes.id, noteLinks.sourceNoteId))
-    .where(and(inArray(notes.vaultId, [...vaultIds]), isNull(notes.deletedAt), inArray(noteLinks.targetPath, targets)))
-    .orderBy(sql`${notes.path} COLLATE "C"`, sql`${notes.vaultId}`, noteLinks.startLine)
-    .limit(CITATION_ROWS + 1)
-  const seen = new Set<string>()
-  const cites: Citation[] = []
-  for (const { updatedAt, target, ...r } of rows) {
-    const named = repoLinkTarget(target, resolvable, [repositoryId])
-    const key = `${r.vaultId}/${r.path}`
-    if (!named || named.path !== path || seen.has(key)) continue
-    seen.add(key)
-    cites.push({ ...r, fresh: updatedAt >= file.updatedAt })
-  }
-  return cites
+    .from(selected)
+    .innerJoin(notes, eq(notes.id, selected.noteId))
+    .innerJoin(noteLinks, and(eq(noteLinks.sourceNoteId, selected.noteId), eq(noteLinks.targetPath, selected.target), eq(noteLinks.startLine, selected.startLine)))
+    .orderBy(sql`${notes.path} COLLATE "C"`, notes.vaultId)
+  return rows.map(({ updatedAt, ...row }) => ({ ...row, fresh: updatedAt >= file.updatedAt }))
 }

@@ -2930,11 +2930,16 @@ UI hides `+ Save view` and `Delete` from users these rules refuse.
     cite the definition's file in one answer: the definition (`symbol`, `at:
     path#La-Lb`, declaration line, the head's `commit`/`tree`), `callers`
     (`codeSites`, member guesses left out), `tests` and `cites`, three
-    `ranked` sections the ladder packs. `cites` reads `note_links` rows whose
-    target is `repo:<name or id>/<path>` in the vaults `listAccessibleVaults`
-    returns for an account token (none for a pinned one), with the link's
-    lines turned into lines of the note's file as backlinks do (#472);
-    `fresh` is note `updated_at` >= file `updated_at`. The MCP-only `explain`
+    `ranked` sections the ladder packs. `cites` computes up to 50 distinct
+    readable note candidates for literal result filtering and lists the first
+    five, one location per note. Repeated links cannot crowd out another note.
+    Supported `repo:`/`code:` spellings resolve before selection, in deterministic
+    note-path/vault/link order; context/frontmatter load only after that bound.
+    The link's lines become whole-file note locations. Item-level compaction
+    retains `vault` so equal paths in different vaults stay distinguishable;
+    count groups retain vault identity too. Account tokens use
+    `listAccessibleVaults`, pinned tokens see no notes. `fresh` remains note
+    `updated_at` >= file `updated_at`. The MCP-only `explain`
     value is not in `REFS`, so the REST `code-refs` route does not take it.
   - `find_symbols` with `overlay` (#676, `mcp/overlay.ts` over
     `repositories/overlay.ts`) answers on base + overlay without writing:
