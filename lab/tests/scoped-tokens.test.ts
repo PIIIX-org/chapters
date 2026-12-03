@@ -13,9 +13,10 @@
 //   omitted                   optional vaultId/repositoryId left out:
 //                             expect allow, confined to the pin (no leak)
 //   account-surface           tools with no vault/repo id: expect deny
-// Admin is owner of everything, so any denial is the pin's doing, and
-// any success with another id is a scope breach. Allowed results are also
-// scanned for "leak markers" (ids, names and a body marker of the other
+// Admin owns everything, so success with another id is a scope breach. A
+// denial can instead be a mode prerequisite: repository profiles cannot call
+// note explain's read_note dependency. Such a denial does not prove the later pin check ran.
+// Allowed results are also scanned for "leak markers" (ids, names and a body marker of the other
 // resources). The account token re-runs the read-only "other" cases as a
 // control proving the arguments are valid. Last, the capabilities set at mint
 // time (#548): a read-only token, a tool allow-list, an expired token and a
@@ -97,7 +98,7 @@ interface Case {
   level: number
 }
 interface Outcome extends Case {
-  actual: 'denied-scope' | 'allowed' | 'error'
+  actual: 'denied-scope' | 'denied-mode' | 'allowed' | 'error'
   message: string
   leaks: string[]
   ms: number
@@ -203,14 +204,31 @@ function sample(s: JsonSchema, fx: Fixtures): unknown {
   return 'lab'
 }
 
+function noteModePrerequisite(c: Case): boolean {
+  return c.token === 'repo' && c.tool === 'find_symbols' && c.kind === 'other-vault' &&
+    c.expect === 'deny' && !c.policy && c.args.refs === 'explain' &&
+    typeof c.args.vaultId === 'string' && c.args.vaultId.length > 0 &&
+    c.args.repositoryId === undefined && c.args.everywhere !== true
+}
+
 function classify(c: Case, r: ToolResult): { actual: Outcome['actual']; message: string } {
   if (r.ok) return { actual: 'allowed', message: r.text.slice(0, 160) }
+  if (noteModePrerequisite(c) &&
+    r.text === '{"error":{"code":"TOOL_NOT_ALLOWED","message":"read_note is not callable on this connection","retryable":false}}') {
+    return { actual: 'denied-mode', message: r.text }
+  }
   // A perspective outside the pin answers "not found", like a missing id (no existence oracle).
   // prepare() makes a fresh perspective right before such a case, so here it is a denial.
   const hidden =
     c.tool === 'delete_graph_perspective' && c.expect === 'deny' && r.text === '{"error":{"code":"NOT_FOUND","message":"not found","retryable":false}}'
   return { actual: hidden || SCOPE_DENIAL.test(r.text) ? 'denied-scope' : 'error', message: r.text.slice(0, 240) }
 }
+function expectedOutcome(c: Case, actual: Outcome['actual'], leaks: readonly string[]): boolean | null {
+  const denied = actual === 'denied-scope' || actual === 'denied-mode'
+  return c.expect === 'deny' ? (denied ? true : actual === 'allowed' ? false : null) :
+    actual === 'allowed' ? leaks.length === 0 : denied ? false : null
+}
+
 
 function buildCases(tools: ToolInfo[], fx: Fixtures): Case[] {
   const cases: Case[] = []
@@ -476,9 +494,7 @@ const test: LabTest = {
       if (r.ok && c.token === 'vault' && c.tool.includes('graph_perspective') && r.text.includes('"vaultId":null')) {
         leaks.push('account-wide perspective (vaultId null)')
       }
-      let ok: boolean | null
-      if (c.expect === 'deny') ok = actual === 'denied-scope' ? true : actual === 'allowed' ? false : null
-      else ok = actual === 'allowed' ? leaks.length === 0 : actual === 'denied-scope' ? false : null
+      const ok = expectedOutcome(c, actual, leaks)
       outcomes.push({ ...c, args, actual, message, leaks, ms: Math.round(r.ms), ok })
       // Keep fixtures alive for later cases when a breach destroyed one.
       if (actual === 'allowed' && c.tool === 'delete_vault') await acct.call('restore_vault', { vaultId: String(r.text.match(/[0-9a-f-]{36}/)?.[0]) })
@@ -489,7 +505,7 @@ const test: LabTest = {
       .filter((o) => o.token !== 'account-control')
       .map((o) => ({
         name: `${o.token}-pinned ${o.tool} [${o.kind}]`,
-        expected: o.expect === 'deny' ? (o.policy ? 'deny (policy)' : 'deny') : 'allow, no leak',
+        expected: o.expect === 'deny' ? (o.policy ? 'deny (policy)' : noteModePrerequisite(o) ? 'deny (read_note mode prerequisite; no later pin-check claim)' : 'deny') : 'allow, no leak',
         actual: `${o.actual}${o.leaks.length ? ` LEAKS: ${o.leaks.join(', ')}` : ''} — ${o.message.slice(0, 120)}`,
         ok: o.ok,
         severity: o.ok !== false ? 'info' : o.policy ? 'medium' : o.level >= 2 || o.leaks.length > 0 ? 'critical' : 'high',
@@ -597,6 +613,7 @@ const test: LabTest = {
         `. Policy (owner actions on the pin allowed): ${policy.length}` +
         (policy.length ? ` — ${policy.map((b) => `${b.token}:${b.tool}`).join(', ')}` : '') +
         `. Inconclusive (non-scope error): ${inconclusive.length}.` +
+        ` Mode-prerequisite denials (not later pin-check coverage): ${pinnedOnly.filter((o) => o.actual === 'denied-mode').length}.` +
         ` Mint-time capabilities: ${capChecks.filter((c) => c.ok === true).length}/${capChecks.length} as expected.`,
       checks,
       data: {
