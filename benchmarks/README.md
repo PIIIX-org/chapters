@@ -292,6 +292,50 @@ node .github/scripts/bench-gate.mjs --compare run-a/results.json run-b/results.j
 counts as worst), replaces the entries of the suites in that run and keeps
 the others.
 
+### Structural non-holdout cohort (#675)
+
+The byte-identical [`fixtures/675-nonholdout-v3.json`](fixtures/675-nonholdout-v3.json)
+is author-exposed development data, not a held-out suite or a replacement for
+the premise benchmark. Its original `PROPOSED` status bytes remain unchanged;
+the [independent freeze](https://github.com/PIIIX-org/chapters/issues/675#issuecomment-7365018866)
+binds its full SHA256. No production notes, existing holdout questions, ranking
+constants, budgets or baseline entries are changed.
+
+The opt-in mode uses the same `benchmarks/run.ts` entry point, but does not load
+the other question suites. It requires the existing official isolated
+GitHub-hosted lab, actually merged separate app/collector PRs, matching
+checkout/event/app commits, and an explicit hash-bound approval receipt.
+It never installs, starts or restarts a runtime.
+
+| variable | meaning |
+|---|---|
+| `BENCH_OBLIGATIONS_MANIFEST` | `benchmarks/fixtures/675-nonholdout-v3.json` |
+| `BENCH_OBLIGATIONS_APPROVAL` | JSON containing `manifestSha256`, `collectorFingerprint`, `sourceCommit`, actual `appPR`/`appMerge` and `collectorPR`/`collectorMerge`, and the approval `approvalURL` permalink |
+| `BENCH_OBLIGATIONS_INSTANCE` | One fresh serial job, `1`, `2` or `3`; arm orders are compound/control, control/compound, compound/control |
+| `BENCH_OBLIGATIONS_RESULTS` | File-only aggregation: comma-separated retained results from all three jobs, with each adjacent `instance-N-prearm.json` |
+
+Each job creates one isolated owner/repository/two-note vault and two fresh
+reader-account connections. Static annotations and source bytes must match the
+actual extraction before a hash-bound pre-arm receipt is written. Only clipped
+joined text informs requests or evidence; opaque cursors drain in order.
+Reader connections are revoked and the host checkout removed. Controlled public
+fixture data remains available for proof inspection until normal lab teardown.
+
+Results retain the old first/all-gold line metrics separately from full
+source-qualified obligations. Official response estimate `R` remains unchanged.
+Supplementary `C = R + ceil(Qchars/4) + ceil(Schars/4) + sum(ceil(Ajchars/4))`
+charges actual canonical question/scope, returned tool definitions/instructions,
+and each request once; it is not the stop budget or a provider-token count.
+
+Artifacts are under `bench-results/675-<source>-<collector>/instance-N*.json`.
+Aggregation rejects reused app containers, changed source/Q/S, missing cases and
+inconsistent ledgers. All nine episodes per arm must be fully correct before
+strictly lower aggregate calls, `R` and `C` can pass; per-case ties/increases stay
+visible. These are protocol-development results, not publishable baseline,
+native/provider/hardware claims or whole #675/#1122/Phase-3 acceptance.
+The real harness fingerprint still changes; historical baselines are not
+relabelled or silently treated as comparable.
+
 ## How to read a run
 
 `bench-results/results.json` holds, per suite: the fingerprint, the index

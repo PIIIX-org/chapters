@@ -1,0 +1,142 @@
+import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
+import { test } from 'node:test'
+import { ObligationCost } from './obligation-accounting.ts'
+import { acceptObligationInstances, runObligationEpisode, type ObligationEpisodeResult, type ObligationInstanceResult } from './obligation-episode.ts'
+import type { ExpectedCase, PublicCase, SchemaPrefix } from './obligation-types.ts'
+
+const task: PublicCase = { id: 's', family: 'symbol', question: 'explain f', inputTarget: { query: 'f' } }
+const scope = { repositoryId: 'r', repositoryName: 'repo', vaultId: 'v', indexedTree: 'tree-1' }
+const prefix: SchemaPrefix = { tools: [], instructions: 'actual instructions', prompts: [] }
+const source = { repositoryId: 'r', path: 'src/a.ts', sha256: 'a'.repeat(64), tree: 'tree-1' }
+const expected: ExpectedCase = { id: 's', facts: { definitions: [{ name: 'f', kind: 'function', path: 'src/a.ts', startLine: 1, endLine: 2, source }], references: [], citations: [], noteTargets: [] } }
+const visible = JSON.stringify({ symbol: { name: 'f', kind: 'function', at: 'src/a.ts#L1-L2', source }, callers: [], tests: [], cites: [], truncated: false })
+const digest = (text: string) => createHash('sha256').update(text).digest('hex')
+
+test('a qualified compound completes without treating metadata as the old source-lines metric', async () => {
+  let calls = 0
+  const result = await runObligationEpisode(task, scope, prefix, 'compound', expected, [{ path: 'src/a.ts', start: 1, end: 2 }], {
+    async callObserved() { calls++; return { text: visible, ms: 1, ok: true, rpc: { retained: true } } },
+  })
+  assert.equal(calls, 1)
+  assert.equal(result.obligations.complete, true)
+  assert.equal(result.obligations.callsToComplete, 1)
+  assert.equal(result.costs.R, Math.ceil(visible.length / 4))
+  assert.equal(result.costs.C, result.costs.R + result.costs.Q + result.costs.S + result.costs.A)
+  assert.equal(result.legacy.tokensToGold, null)
+  assert.equal(result.legacy.tokensToAllGold, null)
+})
+
+test('unclipped raw/structured payload cannot supply unseen facts', async () => {
+  const result = await runObligationEpisode(task, scope, prefix, 'compound', expected, [], {
+    async callObserved() { return { text: '{}', ms: 0, ok: true, rpc: { body: { result: { structuredContent: JSON.parse(visible), content: [{ type: 'text', text: visible }] } } } } },
+  })
+  assert.equal(result.disposition, 'incomplete')
+  assert.equal(result.obligations.complete, false)
+  assert.equal(result.obligations.missed, 1)
+  assert.deepEqual(result.facts.definitions, [])
+  assert.equal(result.obligations.combinedToComplete, null)
+})
+
+test('large charged Q/S cannot stop required control discovery while official R is below its budget', async () => {
+  const hugeSchema = { ...prefix, instructions: 'x'.repeat(180_000) }
+  const requests: Array<{ name: string; arguments: Record<string, unknown> }> = []
+  const text = JSON.stringify({ symbol: { name: 'f', kind: 'function', at: 'src/a.ts#L1-L2', source }, results: [], hits: [], truncated: false })
+  const result = await runObligationEpisode(task, scope, hugeSchema, 'control', expected, [], {
+    async callObserved(request) { requests.push(request); return { text, ms: 0, ok: true } },
+  })
+  assert.deepEqual(requests.map((request) => [request.name, request.arguments.refs ?? null]), [
+    ['find_symbols', 'callers'], ['find_symbols', 'tests'], ['grep', null],
+  ])
+  assert.equal(result.obligations.complete, true)
+  assert.equal(result.costs.C > 40_000, true)
+  assert.equal(result.costs.R < 40_000, true)
+})
+
+test('a clipped or unsupported response remains charged once and cannot complete from its raw tail', async () => {
+  const text = `${visible}${'x'.repeat(100_001)}`
+  const clipped = await runObligationEpisode(task, scope, prefix, 'compound', expected, [], {
+    async callObserved() { return { text, ms: 0, ok: true, rpc: { complete: visible } } },
+  })
+  assert.equal(clipped.trace.length, 1)
+  assert.equal(clipped.trace[0]!.visible.length, 100_000)
+  assert.equal(clipped.costs.R, 25_000)
+  assert.equal(clipped.obligations.complete, false)
+  assert.equal(clipped.obligations.responsesToCompleteOfficial, null)
+  assert.ok(clipped.obligations.error)
+  const unsupported = await runObligationEpisode(task, scope, prefix, 'compound', expected, [], {
+    async callObserved() { return { text: visible, ms: 0, ok: true, unsupported: true } },
+  })
+  assert.equal(unsupported.costs.calls, 1)
+  assert.equal(unsupported.costs.R, Math.ceil(visible.length / 4))
+  assert.equal(unsupported.obligations.complete, false)
+  assert.ok(unsupported.obligations.error)
+})
+
+function row(caseId: string, arm: 'compound' | 'control', calls = arm === 'compound' ? 2 : 3): ObligationEpisodeResult {
+  const ledger = new ObligationCost({ caseId, family: 'symbol', question: `case ${caseId}`, scope }, prefix)
+  const trace: ObligationEpisodeResult['trace'] = []
+  for (let i = 0; i < calls; i++) {
+    const request = { name: `call${i}`, arguments: { budget_tokens: 2000 } }
+    const response = 'x'.repeat(80)
+    trace.push({ request, visible: response, clipped: false, ok: true, unsupported: false, rpc: null, cost: ledger.record(request, response), closure: {} })
+  }
+  const costs = ledger.totals()
+  return {
+    caseId, family: 'symbol', arm, disposition: 'complete', reason: 'all obligations',
+    obligations: { complete: true, responsesToCompleteOfficial: costs.R, combinedToComplete: costs.C, callsToComplete: costs.calls, missed: 0, uncited: 0, incorrectExtras: 0, abstained: false, error: null },
+    costs, prefixes: { question: ledger.questionPrefix, schema: ledger.schemaPrefix, questionSha256: digest(ledger.questionPrefix), schemaSha256: digest(ledger.schemaPrefix) },
+    legacy: { tokensToGold: null, callsToGold: null, tokensToAllGold: null, trace: [] },
+    facts: { definitions: [], references: [], citations: [], noteTargets: [] }, trace,
+  }
+}
+const caseIds = ['s', 'r', 'n']
+function instances(): ObligationInstanceResult[] {
+  return [1, 2, 3].map((instance) => ({ instance, instanceIdentity: String(instance).repeat(64), appCommit: 'a'.repeat(40), manifestSha256: 'b'.repeat(64), collectorFingerprint: 'c'.repeat(64), corpusCommit: 'd'.repeat(40), episodes: caseIds.flatMap((caseId) => [row(caseId, 'compound'), row(caseId, 'control')]) }))
+}
+
+test('all nine complete matched episodes must strictly improve aggregate calls, R and C; individual increases remain visible', () => {
+  const input = instances()
+  input[0]!.episodes[0] = row('s', 'compound', 4)
+  const result = acceptObligationInstances(input, caseIds)
+  assert.equal(result.accepted, true)
+  assert.equal(result.episodesPerArm, 9)
+  assert.equal(result.paired.length, 9)
+  assert.equal(result.paired[0]!.delta.calls, 1)
+  assert.equal(result.paired[0]!.delta.R > 0, true)
+  assert.equal(result.totals.compound.calls < result.totals.control.calls, true)
+})
+
+test('one incomplete, uncited, incorrect, or errored case cannot become a partial efficiency win', () => {
+  for (const change of [
+    (r: ObligationEpisodeResult) => { r.obligations.complete = false; r.obligations.missed = 1 },
+    (r: ObligationEpisodeResult) => { r.obligations.uncited = 1 },
+    (r: ObligationEpisodeResult) => { r.obligations.incorrectExtras = 1 },
+    (r: ObligationEpisodeResult) => { r.obligations.error = 'failed' },
+  ]) {
+    const input = instances(); change(input[2]!.episodes[4]!)
+    const result = acceptObligationInstances(input, caseIds)
+    assert.equal(result.allComplete, false)
+    assert.equal(result.accepted, false)
+    assert.equal(result.paired.length, 9)
+  }
+})
+
+test('ties are not strict improvement and missing/duplicate/stale instances or altered Q/S fail closed', () => {
+  const tied = instances()
+  for (const instance of tied) for (const caseId of caseIds) instance.episodes[instance.episodes.findIndex((e) => e.caseId === caseId && e.arm === 'compound')] = row(caseId, 'compound', 3)
+  assert.equal(acceptObligationInstances(tied, caseIds).accepted, false)
+  assert.throws(() => acceptObligationInstances(instances().slice(0, 2), caseIds), /Three/)
+  const reused = instances(); reused[2]!.instanceIdentity = reused[1]!.instanceIdentity
+  assert.throws(() => acceptObligationInstances(reused, caseIds), /distinct/)
+  const omitted = instances(); omitted[0]!.episodes.pop()
+  assert.throws(() => acceptObligationInstances(omitted, caseIds), /every case/)
+  const duplicated = instances(); duplicated[0]!.episodes[1] = duplicated[0]!.episodes[0]!
+  assert.throws(() => acceptObligationInstances(duplicated, caseIds), /Missing or duplicate/)
+  const sourceDrift = instances(); sourceDrift[1]!.appCommit = 'e'.repeat(40)
+  assert.throws(() => acceptObligationInstances(sourceDrift, caseIds), /appCommit/)
+  const changed = instances(); changed[0]!.episodes[1]!.prefixes.schema += '!'
+  assert.throws(() => acceptObligationInstances(changed, caseIds), /accounting|Q\/S/)
+  const cost = instances(); cost[0]!.episodes[0]!.costs.C--
+  assert.throws(() => acceptObligationInstances(cost, caseIds), /accounting/)
+})
