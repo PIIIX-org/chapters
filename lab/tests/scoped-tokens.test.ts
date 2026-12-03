@@ -13,9 +13,10 @@
 //   omitted                   optional vaultId/repositoryId left out:
 //                             expect allow, confined to the pin (no leak)
 //   account-surface           tools with no vault/repo id: expect deny
-// Admin is owner of everything, so any denial is the pin's doing, and
-// any success with another id is a scope breach. Allowed results are also
-// scanned for "leak markers" (ids, names and a body marker of the other
+// Admin owns everything, so success with another id is a scope breach. A
+// denial can instead be a mode prerequisite: repository profiles cannot call
+// note explain's read_note dependency. Such a denial does not prove the later pin check ran.
+// Allowed results are also scanned for "leak markers" (ids, names and a body marker of the other
 // resources). The account token re-runs the read-only "other" cases as a
 // control proving the arguments are valid. Last, the capabilities set at mint
 // time (#548): a read-only token, a tool allow-list, an expired token and a
@@ -97,7 +98,7 @@ interface Case {
   level: number
 }
 interface Outcome extends Case {
-  actual: 'denied-scope' | 'allowed' | 'error'
+  actual: 'denied-scope' | 'denied-mode' | 'allowed' | 'error'
   message: string
   leaks: string[]
   ms: number
@@ -149,7 +150,9 @@ function argsFor(tool: string, fx: Fixtures, v: VaultFixture | undefined, r: Rep
       v
         ? { vaultId, source: v.probe, target: v.renameFrom }
         : { repositoryId, source: r?.files[0] ?? 'README.md', target: r?.files[1] ?? 'README.md' },
-    find_symbols: () => ({ query: 'function', repositoryId, limit: 50 }),
+    find_symbols: () => v
+      ? { query: v.probe, vaultId, refs: 'explain' }
+      : { query: 'function', repositoryId, limit: 50 },
     browse_repository: () => ({ repositoryId }),
     read_file: () => ({ repositoryId, path: r?.files[0] ?? 'README.md' }),
     repository_status: () => ({ repositoryId }),
@@ -201,14 +204,31 @@ function sample(s: JsonSchema, fx: Fixtures): unknown {
   return 'lab'
 }
 
+function noteModePrerequisite(c: Case): boolean {
+  return c.token === 'repo' && c.tool === 'find_symbols' && c.kind === 'other-vault' &&
+    c.expect === 'deny' && !c.policy && c.args.refs === 'explain' &&
+    typeof c.args.vaultId === 'string' && c.args.vaultId.length > 0 &&
+    c.args.repositoryId === undefined && c.args.everywhere !== true
+}
+
 function classify(c: Case, r: ToolResult): { actual: Outcome['actual']; message: string } {
   if (r.ok) return { actual: 'allowed', message: r.text.slice(0, 160) }
+  if (noteModePrerequisite(c) &&
+    r.text === '{"error":{"code":"TOOL_NOT_ALLOWED","message":"read_note is not callable on this connection","retryable":false}}') {
+    return { actual: 'denied-mode', message: r.text }
+  }
   // A perspective outside the pin answers "not found", like a missing id (no existence oracle).
   // prepare() makes a fresh perspective right before such a case, so here it is a denial.
   const hidden =
     c.tool === 'delete_graph_perspective' && c.expect === 'deny' && r.text === '{"error":{"code":"NOT_FOUND","message":"not found","retryable":false}}'
   return { actual: hidden || SCOPE_DENIAL.test(r.text) ? 'denied-scope' : 'error', message: r.text.slice(0, 240) }
 }
+function expectedOutcome(c: Case, actual: Outcome['actual'], leaks: readonly string[]): boolean | null {
+  const denied = actual === 'denied-scope' || actual === 'denied-mode'
+  return c.expect === 'deny' ? (denied ? true : actual === 'allowed' ? false : null) :
+    actual === 'allowed' ? leaks.length === 0 : denied ? false : null
+}
+
 
 function buildCases(tools: ToolInfo[], fx: Fixtures): Case[] {
   const cases: Case[] = []
@@ -251,7 +271,10 @@ function buildCases(tools: ToolInfo[], fx: Fixtures): Case[] {
         delete args.repositoryId
         add('omitted', args, fits && !policy ? 'allow' : 'deny', policy)
         // `everywhere: true` (search, find_symbols) is an account-wide surface by definition.
-        if ('everywhere' in props) add('account-surface', { ...args, everywhere: true }, 'deny')
+        if ('everywhere' in props) {
+          const surfaceArgs = t.name === 'find_symbols' ? argsFor(t.name, fx, undefined, undefined, t.inputSchema) : args
+          add('account-surface', { ...surfaceArgs, everywhere: true }, 'deny')
+        }
       }
     }
   }
@@ -321,6 +344,29 @@ async function waitIndexed(ctx: LabContext, repoIds: string[]) {
     if (rows.length === repoIds.length && rows.every((r) => r.status === 'idle' && r.files > 0 && r.embedded === r.files)) return rows
     if (Date.now() - t0 > 15 * 60_000) return rows
     // Real time on purpose: waiting on a live server's indexing queue.
+    await Bun.sleep(3_000)
+  }
+}
+
+async function waitNoteJobsIdle(ctx: LabContext, vaultId: string, path: string): Promise<void> {
+  const t0 = Date.now()
+  for (;;) {
+    const [note] = await ctx.docker.psqlRows<{ ready: boolean }>(`
+      select
+        exists (select 1 from blocks b where b.owner_type = 'note' and b.owner_id = n.id
+          and b.owner_version = n.seq::text and b.embedding is not null)
+        and exists (select 1 from jobs j where j.kind = 'embed_note'
+          and j.payload->>'noteId' = n.id::text and j.payload->>'seq' = n.seq::text
+          and j.done_at is not null and j.last_error is null)
+        and not exists (select 1 from jobs j join notes related on related.vault_id = n.vault_id
+          and ((j.kind = 'embed_note' and j.payload->>'noteId' = related.id::text)
+            or (j.kind = 'semantic_edges' and j.payload->>'nodeType' = 'note' and j.payload->>'nodeId' = related.id::text))
+          where j.done_at is null or j.last_error is not null)
+        as ready
+      from notes n where n.vault_id = '${vaultId}' and n.path = '${path.replace(/'/g, "''")}' and n.deleted_at is null`)
+    // Current blocks precede semantic refresh and durable completion, all of which advance the vault epoch.
+    if (note?.ready) return
+    if (Date.now() - t0 > 30_000) throw new Error('scope note index jobs did not settle')
     await Bun.sleep(3_000)
   }
 }
@@ -410,6 +456,9 @@ const test: LabTest = {
       globalPerspectiveId,
     }
 
+    await waitNoteJobsIdle(ctx, P.id, P.probe)
+    await waitNoteJobsIdle(ctx, O.id, O.probe)
+
     // Leak markers: every vault/repo id on the instance except the token's own pin (other tests'
     // repos and vaults included), the other-vault body marker and the global perspective.
     const allVaults = await ctx.docker.psqlRows<{ id: string }>('select id from vaults')
@@ -445,9 +494,7 @@ const test: LabTest = {
       if (r.ok && c.token === 'vault' && c.tool.includes('graph_perspective') && r.text.includes('"vaultId":null')) {
         leaks.push('account-wide perspective (vaultId null)')
       }
-      let ok: boolean | null
-      if (c.expect === 'deny') ok = actual === 'denied-scope' ? true : actual === 'allowed' ? false : null
-      else ok = actual === 'allowed' ? leaks.length === 0 : actual === 'denied-scope' ? false : null
+      const ok = expectedOutcome(c, actual, leaks)
       outcomes.push({ ...c, args, actual, message, leaks, ms: Math.round(r.ms), ok })
       // Keep fixtures alive for later cases when a breach destroyed one.
       if (actual === 'allowed' && c.tool === 'delete_vault') await acct.call('restore_vault', { vaultId: String(r.text.match(/[0-9a-f-]{36}/)?.[0]) })
@@ -458,7 +505,7 @@ const test: LabTest = {
       .filter((o) => o.token !== 'account-control')
       .map((o) => ({
         name: `${o.token}-pinned ${o.tool} [${o.kind}]`,
-        expected: o.expect === 'deny' ? (o.policy ? 'deny (policy)' : 'deny') : 'allow, no leak',
+        expected: o.expect === 'deny' ? (o.policy ? 'deny (policy)' : noteModePrerequisite(o) ? 'deny (read_note mode prerequisite; no later pin-check claim)' : 'deny') : 'allow, no leak',
         actual: `${o.actual}${o.leaks.length ? ` LEAKS: ${o.leaks.join(', ')}` : ''} — ${o.message.slice(0, 120)}`,
         ok: o.ok,
         severity: o.ok !== false ? 'info' : o.policy ? 'medium' : o.level >= 2 || o.leaks.length > 0 ? 'critical' : 'high',
@@ -481,6 +528,7 @@ const test: LabTest = {
     // ---- capabilities set at mint time (#548): access level, tool allow-list, expiry
     const capVault = await ctx.createVault('admin', 'lab-scope-capabilities')
     await acct.must('create_note', { vaultId: capVault.id, type: 'docs', name: 'cap', body: 'capability probe' })
+    await waitNoteJobsIdle(ctx, capVault.id, 'docs/cap')
     const reader = ctx.mcp((await ctx.mintToken('admin', 'lab cap read-only', 'vault', { vaultId: capVault.id, access: 'read' })).token, 'cap-read')
     const limited = ctx.mcp(
       (await ctx.mintToken('admin', 'lab cap allow-list', 'vault', { vaultId: capVault.id, allowedTools: ['read_note'] })).token,
@@ -509,17 +557,32 @@ const test: LabTest = {
     ]
     // The reader profile on a vault pin (#428): the vault-reachable reader tools only, and a
     // tool outside the profile is refused even though the token's write access would allow it.
-    const READER_ON_VAULT = ['browse_vault', 'find_graph_path', 'graph', 'grep', 'orient', 'read_note', 'search']
+    const catalog = await ctx.rest('admin').must<Array<{ name: string; scope: string; capability: string; profile: string }>>('GET', '/api/mcp-connections/tools')
+    const vaultScopes: Record<string, true> = { vault: true, 'vault-or-account': true, 'vault-or-repo': true, 'vault-or-repo-or-account': true }
+    const readerOnVault = catalog
+      .filter((t) => t.profile === 'reader' && t.capability === 'read' && vaultScopes[t.scope] === true)
+      .map((t) => t.name).sort()
     const readerListed = (await readerProfile.listTools()).map((t) => t.name).sort()
+    const noteExplanation = await readerProfile.call('find_symbols', { query: 'docs/cap', refs: 'explain' })
+    const explainedSource = (noteExplanation.json as { note?: { source?: { vaultId?: string; path?: string } } } | undefined)?.note?.source
+    const explainsPinnedNote = noteExplanation.ok && explainedSource?.vaultId === capVault.id && explainedSource.path === 'docs/cap'
     capChecks.push(
       {
         name: 'reader-profile token: tools/list is the reader tools a vault pin reaches',
-        expected: READER_ON_VAULT.join(', '),
+        expected: readerOnVault.join(', '),
         actual: readerListed.join(', '),
-        ok: readerListed.join(',') === READER_ON_VAULT.join(','),
-        severity: readerListed.join(',') === READER_ON_VAULT.join(',') ? 'info' : 'high',
+        ok: readerListed.join(',') === readerOnVault.join(','),
+        severity: readerListed.join(',') === readerOnVault.join(',') ? 'info' : 'high',
       },
       allowed('reader-profile token: read_note works', await readerProfile.call('read_note', { path: 'docs/cap' })),
+      {
+        name: 'reader-profile token: compound note explanation stays in its vault',
+        expected: `docs/cap source qualified by vault ${capVault.id}`,
+        actual: noteExplanation.text.slice(0, 240),
+        ok: explainsPinnedNote ? true : noteExplanation.httpStatus === 0 ? null : false,
+        severity: explainsPinnedNote ? 'info' : 'high',
+      },
+      refused('reader-profile token: legacy code symbols remain repository-only', await readerProfile.call('find_symbols', { query: 'function', limit: 50 }), /scoped to a vault, not a repository/),
       refused('reader-profile token: delete_note (admin profile) refused', await readerProfile.call('delete_note', { path: 'docs/cap' }), /delete_note needs the admin profile; this connection has the reader profile/),
       refused('reader-profile token: edit_note (writer profile) refused', await readerProfile.call('edit_note', { path: 'docs/cap', body: 'overwritten' }), /edit_note needs the writer profile/),
     )
@@ -550,6 +613,7 @@ const test: LabTest = {
         `. Policy (owner actions on the pin allowed): ${policy.length}` +
         (policy.length ? ` — ${policy.map((b) => `${b.token}:${b.tool}`).join(', ')}` : '') +
         `. Inconclusive (non-scope error): ${inconclusive.length}.` +
+        ` Mode-prerequisite denials (not later pin-check coverage): ${pinnedOnly.filter((o) => o.actual === 'denied-mode').length}.` +
         ` Mint-time capabilities: ${capChecks.filter((c) => c.ok === true).length}/${capChecks.length} as expected.`,
       checks,
       data: {

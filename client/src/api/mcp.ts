@@ -49,7 +49,7 @@ export interface McpMintOptions {
 /** One MCP tool as the server registers it. */
 export interface McpToolInfo {
   name: string
-  scope: 'account' | 'vault' | 'vault-or-account' | 'repository' | 'repository-or-account' | 'vault-or-repo'
+  scope: 'account' | 'vault' | 'vault-or-account' | 'repository' | 'repository-or-account' | 'vault-or-repo' | 'vault-or-repo-or-account'
   capability: McpAccess
   /** The user's permission on a pinned vault or repository that the tool needs (#649). */
   pinPermission: 'read' | 'edit' | 'owner'

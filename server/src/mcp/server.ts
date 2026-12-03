@@ -82,6 +82,8 @@ import { resolveNotePath } from '../notes/okf/paths.js'
 import { auditVaultConformance } from '../notes/audit.js'
 import { orientAnswer } from './orient.js'
 import { explainAnswer } from './explain.js'
+import { EXPLAIN_LIMITS, ExplainWork, explainTooLarge, explainUnavailable } from './explain-work.js'
+import { compoundPermissions, type CompoundRecovery } from './compound-permissions.js'
 import { OVERLAY_SPARE, overlayHits, readOverlay } from './overlay.js'
 import { changedFilesAnswer } from './changes.js'
 import { deleteRepositoryRecord, folderProbe, indexedVersion, listFileBlocks, listFileSymbols, listRepositoryFilesPage, readRepositoryFile, repositoryIndexedVersion } from '../repositories/store.js'
@@ -243,6 +245,7 @@ interface ScopeTargets {
   repository: { repositoryId: string }
   'repository-or-account': { repositoryId: string | null }
   'vault-or-repo': { resources: ResourceSet }
+  'vault-or-repo-or-account': { vaultId?: string; repositoryId: string | null; resources?: ResourceSet }
 }
 type ToolScope = keyof ScopeTargets
 /** The ids a call addresses; `null` names an account-wide object (a global perspective). */
@@ -274,9 +277,10 @@ const REACHABLE_SCOPES: Record<McpAuth['connection']['scope'], Partial<Record<To
     repository: true,
     'repository-or-account': true,
     'vault-or-repo': true,
+    'vault-or-repo-or-account': true,
   },
-  vault: { connection: true, vault: true, 'vault-or-account': true, 'vault-or-repo': true },
-  repository: { connection: true, repository: true, 'repository-or-account': true, 'vault-or-repo': true },
+  vault: { connection: true, vault: true, 'vault-or-account': true, 'vault-or-repo': true, 'vault-or-repo-or-account': true },
+  repository: { connection: true, repository: true, 'repository-or-account': true, 'vault-or-repo': true, 'vault-or-repo-or-account': true },
 }
 
 /**
@@ -816,6 +820,14 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
       }
       return { repositoryId: pinOrAccount(name, ids.repositoryId, repositoryFor) }
     },
+    'vault-or-repo-or-account': async (name, ids, everywhere) => {
+      if (auth.connection.scope === 'vault' || ids.vaultId) return { vaultId: vaultFor(ids.vaultId ?? undefined), repositoryId: null }
+      if (everywhere) {
+        requireAccountScope(`${name} everywhere`)
+        return { repositoryId: null }
+      }
+      return { repositoryId: pinOrAccount(name, ids.repositoryId, repositoryFor) }
+    },
     'vault-or-repo': async (name, ids, everywhere) => {
       if (everywhere) {
         requireAccountScope(`${name} everywhere`)
@@ -908,7 +920,7 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
       idempotent?: true
       budget?: B
     },
-    handler: (args: A, scoped: ScopeTargets[S], page: Page) => Promise<B extends BudgetKind ? Budgeted : unknown>,
+    handler: (args: A, scoped: ScopeTargets[S], page: Page, work?: ExplainWork) => Promise<B extends BudgetKind ? Budgeted : unknown>,
   ): void {
     if (!Object.hasOwn(scopeResolvers, def.scope)) {
       throw new Error(`MCP tool ${name} has no valid scope declaration`)
@@ -933,14 +945,68 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
     const config = { description: def.description, inputSchema, annotations, ...(def.outputSchema ? { outputSchema: def.outputSchema } : {}) }
     // The opt-in usage report (#678, usage/recorder.ts) is told what the call resolved and answered; while it is off, nothing.
     registerTool(name, config, withUsage(auth, name, async (raw: unknown, usage: UsageProbe) => {
+      let recoveryState: { work: ExplainWork; permission: string; ready: boolean } | undefined
+      let finalGuard: ((failure?: unknown) => Promise<void>) | undefined
+      let finalRecovery: CompoundRecovery | undefined
+      const recoverCompoundId = async (kind: 'vault' | 'repository', given: string) => {
+        const state = recoveryState!
+        const result = await compoundPermissions(auth, state.work, undefined, undefined, {
+          kind, given: UUID_PATTERN.test(given) ? given : null,
+        })
+        if (result.permission !== state.permission) throw new McpToolError('BUSY', 'permissions changed during this call; retry')
+        if (result.recovery?.overflow && !result.recovery.knownAccessible) explainTooLarge('resources', EXPLAIN_LIMITS.resources + 1, EXPLAIN_LIMITS.resources)
+        return result.recovery!
+      }
       try {
         requireCapability(name, def.capability, profile)
         // The SDK has already parsed the arguments with `inputSchema`, the shape A describes.
         const args = (raw ?? {}) as A
+        const compound = name === 'find_symbols' && args.refs === 'explain'
+        const noteRoute = name === 'find_symbols' && (auth.connection.scope === 'vault' || args.vaultId !== undefined)
+        const work = compound ? new ExplainWork() : undefined
+        const initial = work ? await compoundPermissions(auth, work) : auth.connection.scope !== 'account' &&
+          (noteRoute || typeof args.vaultId === 'string' || typeof args.repositoryId === 'string')
+          ? await compoundPermissions(auth, new ExplainWork()) : null
+        if (work && initial) recoveryState = { work, permission: initial.permission, ready: false }
+        if (name === 'find_symbols' && !compound && auth.connection.scope === 'vault') {
+          throw new McpToolError('TOOL_NOT_ALLOWED', 'this connection is scoped to a vault, not a repository')
+        }
+        if (name === 'find_symbols' && (compound || noteRoute)) {
+          if (noteRoute && !callable('read_note', 'vault', 'read', 'reader')) {
+            throw new McpToolError('TOOL_NOT_ALLOWED', 'read_note is not callable on this connection')
+          }
+          if (args.vaultId !== undefined && args.repositoryId !== undefined) throw new McpToolError('INVALID_ARGUMENT', 'choose vaultId or repositoryId')
+          if (noteRoute) {
+            if (auth.connection.scope === 'repository') throw new McpToolError('TOOL_NOT_ALLOWED', 'this connection is scoped to a repository')
+            if (!compound) throw new McpToolError('INVALID_ARGUMENT', 'vault targets require refs: \"explain\"')
+            for (const field of ['repositoryId', 'everywhere', 'kind', 'path', 'depth', 'limit', 'overlay']) {
+              if (args[field] !== undefined) throw new McpToolError('INVALID_ARGUMENT', `${field} is not valid for a note target`, { field })
+            }
+          } else if (compound && args.everywhere === true) {
+            throw new McpToolError('INVALID_ARGUMENT', 'refs: \"explain\" requires one repository and everywhere: false', { field: 'everywhere' })
+          }
+        }
+        if (recoveryState) recoveryState.ready = true
         for (const [kind, id] of [['vault', args.vaultId], ['repository', args.repositoryId]] as const) {
           if (typeof id !== 'string') continue
-          const refusal = await idRefusal(kind, id)
-          if (refusal) throw refusal
+          if (!compound) {
+            const refusal = await idRefusal(kind, id)
+            if (refusal) throw refusal
+            continue
+          }
+          const scope = auth.connection.scope
+          const pin = scope === kind ? (kind === 'vault' ? auth.connection.vaultId : auth.connection.repositoryId) : null
+          if ((pin && id !== pin) || (!pin && !UUID_PATTERN.test(id))) {
+            const recovery = await recoverCompoundId(kind, id)
+            if (recovery.oversized) explainTooLarge('resource name bytes', EXPLAIN_LIMITS.text + 1, EXPLAIN_LIMITS.text)
+            const { suggestions } = recovery
+            const field = kind === 'vault' ? 'vaultId' : 'repositoryId'
+            if (pin) {
+              const named = suggestions[0] ?? pin
+              throw new McpToolError('TOOL_NOT_ALLOWED', `this connection is pinned to a different ${kind}: use ${field} ${named}, or omit it`, { field, suggestions: [named] })
+            }
+            throw new McpToolError('INVALID_ARGUMENT', `${field} is not a UUID: use one of the suggestions`, { field, suggestions })
+          }
         }
         const ids: ScopeIds = def.ids
           ? await def.ids(args)
@@ -949,6 +1015,21 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
               repositoryId: typeof args.repositoryId === 'string' ? args.repositoryId : undefined,
             }
         const scoped = await resolve(name, ids, args.everywhere === true)
+        let compoundResources: CacheResources | null = null
+        if (work) {
+          const target = scoped as { vaultId?: string; repositoryId: string | null; resources?: ResourceSet }
+          if (!target.vaultId && !target.repositoryId) throw new McpToolError('INVALID_ARGUMENT', 'refs: \"explain\" requires one repository', { field: 'repositoryId' })
+          const selected = await compoundPermissions(auth, work, {
+            vaultId: target.vaultId,
+            repositoryId: target.repositoryId ?? undefined,
+            citations: !target.vaultId && auth.connection.scope === 'account' && callable('read_note', 'vault', 'read', 'reader'),
+          })
+          if (selected.permission !== initial!.permission) throw new McpToolError('BUSY', 'permissions changed during this call; retry')
+          compoundResources = selected.resources
+          target.resources = { vaultIds: [...selected.resources.vaultIds], repositoryIds: [...selected.resources.repositoryIds] }
+          work.json(args, 2)
+          work.json(target, 2)
+        }
         usage.scoped = scoped
         if (!budget) {
           const result = await handler(args, scoped, NO_PAGE)
@@ -960,21 +1041,42 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
         let resultResources: CacheResources | null = null
         if (RESULT_TOOLS[name]) {
           const target = scoped as { resources?: CacheResources; repositoryId?: string | null }
-          if (name === 'find_symbols' && target.repositoryId && at !== null) await requireRepositoryAccess(target.repositoryId)
-          resultResources = target.resources ?? {
-            vaultIds: args.refs === 'explain' && auth.connection.scope === 'account' ? (await listAccessibleVaults(auth.user.id)).map((vault) => vault.id) : [],
+          if (!work && name === 'find_symbols' && target.repositoryId && at !== null) await requireRepositoryAccess(target.repositoryId)
+          resultResources = compoundResources ?? target.resources ?? {
+            vaultIds: [],
             repositoryIds: target.repositoryId ? [target.repositoryId] : (await listAccessibleRepositories(auth.user.id)).map((repository) => repository.id),
           }
         }
         const caller = resultResources ? cacheCaller(auth) : null
-        const before = resultResources ? cacheKey(name, args, resultResources, await readEpochs(resultResources), caller!) : null
+        const epochBefore = resultResources ? (work ? (await compoundPermissions(auth, work, undefined, resultResources)).epochs : await readEpochs(resultResources)) : null
+        if (work && epochBefore?.permission !== initial!.permission) throw new McpToolError('BUSY', 'permissions changed during this call; retry')
+        const before = resultResources ? cacheKey(name, args, resultResources, epochBefore!, caller!) : null
         if (resultResources && at !== null && (before === null || at.h !== before.slice(0, 16))) {
           throw new McpToolError('CURSOR_STALE', 'stale cursor: the result snapshot changed; start again without `cursor`')
         }
+        if (work && resultResources) {
+          const reserved = work.reservePermission()
+          finalGuard = async (failure?: unknown) => {
+            const raw0 = (raw ?? {}) as { vaultId?: unknown; repositoryId?: unknown }
+            const kind = typeof raw0.repositoryId === 'string' ? 'repository' : 'vault'
+            const given = kind === 'repository' ? raw0.repositoryId : raw0.vaultId
+            const recovery = failure instanceof McpToolError && failure.code === 'NOT_FOUND' && auth.connection.scope === 'account' && typeof given === 'string'
+              ? { kind, given: UUID_PATTERN.test(given) ? given : null } as const : undefined
+            const final = await compoundPermissions(auth, reserved, undefined, resultResources, recovery)
+            const after = cacheKey(name, args, resultResources!, final.epochs, caller!)
+            if (before === null || before !== after || final.permission !== initial!.permission) {
+              throw new McpToolError('BUSY', 'the result snapshot changed during this call; retry')
+            }
+            if (final.recovery?.overflow && !final.recovery.knownAccessible) explainTooLarge('resources', EXPLAIN_LIMITS.resources + 1, EXPLAIN_LIMITS.resources)
+            finalRecovery = final.recovery
+          }
+        }
         // A literal result filter always replays the same bounded computed
         // set; its continuation is over filtered rows, not a new SQL page.
-        let answer = (await handler(args, scoped, new Page(RESULT_TOOLS[name] && args.grep !== undefined ? null : at))) as Budgeted
-        if (resultResources) {
+        let answer = (await handler(args, scoped, new Page(RESULT_TOOLS[name] && args.grep !== undefined ? null : at), work)) as Budgeted
+        if (work && answer.transient && at !== null) explainUnavailable('continuation is unavailable for this presentation')
+        if (work && before !== null) answer = resultHandle(answer, before, typeof args.grep === 'string' ? args.grep : undefined)
+        if (resultResources && !work) {
           const after = cacheKey(name, args, resultResources, await readEpochs(resultResources), caller!)
           if (before !== null && before === after) {
             answer = resultHandle(answer, before, typeof args.grep === 'string' ? args.grep : undefined)
@@ -988,22 +1090,51 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
         const budgetTokens = typeof args.budget_tokens === 'number' ? args.budget_tokens : DEFAULT_BUDGET[budget]
         const { text, blocks, truncated, seen } = render(answer, { tool: name, fingerprint, budget: budgetTokens, at })
         await answer.rendered?.(truncated, seen)
+        if (finalGuard) {
+          const guard = finalGuard
+          finalGuard = undefined
+          await guard()
+        }
         return answered(text, blocks)
       } catch (err) {
         // An id the caller cannot see is a missing one (#439); it names the caller's own ids (#1101).
-        const raw0 = (raw ?? {}) as { vaultId?: unknown; repositoryId?: unknown }
-        if (err instanceof McpToolError && err.code === 'NOT_FOUND' && auth.connection.scope === 'account') {
-          // With both ids given, the one the account cannot see is the one named.
-          for (const [kind, given] of [['repository', raw0.repositoryId], ['vault', raw0.vaultId]] as const) {
-            if (typeof given !== 'string') continue
-            const names = await accessibleIds(kind)
-            if (names.some((n) => n.startsWith(`${given.toLowerCase()} (`))) continue
-            const result = errorResult(toErrorEnvelope(new McpToolError('NOT_FOUND', 'not found', { suggestions: names.slice(0, ID_SUGGESTIONS) })))
-            toolErrors.add(result)
-            return result
+        const raw0 = (raw ?? {}) as { vaultId?: unknown; repositoryId?: unknown; refs?: unknown }
+        let failure = err
+        if (finalGuard) {
+          const guard = finalGuard
+          finalGuard = undefined
+          try { await guard(failure) } catch (error) { failure = error }
+        }
+        if (failure instanceof McpToolError && failure.code === 'NOT_FOUND' && auth.connection.scope === 'account') {
+          if (name === 'find_symbols' && raw0.refs === 'explain') {
+            if (recoveryState?.ready) {
+              const kind = typeof raw0.repositoryId === 'string' ? 'repository' : 'vault'
+              const given = kind === 'repository' ? raw0.repositoryId : raw0.vaultId
+              if (typeof given === 'string') {
+                try {
+                  const recovery = finalRecovery ?? await recoverCompoundId(kind, given)
+                  if (!recovery.knownAccessible) {
+                    if (recovery.oversized) explainTooLarge('resource name bytes', EXPLAIN_LIMITS.text + 1, EXPLAIN_LIMITS.text)
+                    failure = new McpToolError('NOT_FOUND', 'not found', { suggestions: recovery.suggestions })
+                  }
+                } catch (error) {
+                  failure = error
+                }
+              }
+            }
+          } else if (!(name === 'find_symbols' && raw0.vaultId !== undefined)) {
+            // With both ids given, the one the account cannot see is the one named.
+            for (const [kind, given] of [['repository', raw0.repositoryId], ['vault', raw0.vaultId]] as const) {
+              if (typeof given !== 'string') continue
+              const names = await accessibleIds(kind)
+              if (names.some((n) => n.startsWith(`${given.toLowerCase()} (`))) continue
+              const result = errorResult(toErrorEnvelope(new McpToolError('NOT_FOUND', 'not found', { suggestions: names.slice(0, ID_SUGGESTIONS) })))
+              toolErrors.add(result)
+              return result
+            }
           }
         }
-        const result = errorResult(toErrorEnvelope(err))
+        const result = errorResult(toErrorEnvelope(failure))
         toolErrors.add(result)
         return result
       }
@@ -3170,19 +3301,19 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
   tool(
     'find_symbols',
     {
-      scope: 'repository-or-account',
+      scope: 'vault-or-repo-or-account',
       capability: 'read',
       profile: 'reader',
       // The kinds are the `kind` enum (#450): naming them again in the description would cost reader tokens twice.
-      description:
-        'Search code declarations by meaning, signature or name, with ranges/snippets. `refs`: sites of symbol `query`.',
+      description: 'Find code by name/signature/meaning; refs: sites or explain code/notes.',
       inputSchema: {
-        query: z.string().describe('Name, signature or meaning'),
+        query: z.string().describe('Symbol or note path'),
+        vaultId: VAULT_ID,
         kind: z.enum(SYMBOL_KINDS).optional().describe('Symbol kind'),
         repositoryId: ID_ARG.optional().describe('Repository'),
         everywhere: z.boolean().optional().describe('All accessible (account tokens)'),
         limit: intRange('limit', 1, 50).optional().describe('Max results'),
-        refs: z.enum([...REFS, 'explain']).optional().describe('Sites of a symbol; at: `path:line`; explain: sites, notes'),
+        refs: z.enum([...REFS, 'explain']).optional().describe('Sites; at:path:line; explain:symbol/range/note'),
         path: z.string().optional().describe("Definition's file"),
         depth: intRange('depth', 1, 3).optional().describe('impact levels; default 2'),
         overlay: z.string().optional().describe('`git diff --no-renames` vs indexed commit: searches your edits'),
@@ -3191,8 +3322,9 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
     },
     async (
       args: { query: string; kind?: SymbolKind; limit?: number; refs?: Refs | 'explain'; path?: string; depth?: number; overlay?: string },
-      { repositoryId },
+      { vaultId, repositoryId, resources },
       page,
+      work,
     ) => {
       const { overlay, ...refsArgs } = args
       if (overlay !== undefined && (args.refs !== undefined || !repositoryId)) {
@@ -3201,13 +3333,10 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
       const patches = overlay === undefined ? null : readOverlay(overlay)
       // null: an account-scoped connection with no repositoryId, or `everywhere`.
       if (args.refs === 'explain') {
-        if (!repositoryId) throw new McpToolError('INVALID_ARGUMENT', '`refs` reads one repository: pass `repositoryId`', { field: 'repositoryId' })
-        if (args.depth !== undefined) throw new McpToolError('INVALID_ARGUMENT', '`depth` goes with `refs: "impact"`', { field: 'depth' })
-        if (args.limit !== undefined) throw new McpToolError('INVALID_ARGUMENT', '`refs: "explain"` has fixed list sizes: leave out `limit`', { field: 'limit' })
-        await requireRepositoryAccess(repositoryId)
-        // The vaults whose notes may cite the code: every readable one for an account token, none for a pinned one.
-        const vaultIds = auth.connection.scope === 'account' ? (await listAccessibleVaults(auth.user.id)).map((v) => v.id) : []
-        return explainAnswer(repositoryId, refsArgs, vaultIds, await repositoryIndexedVersion(repositoryId))
+        if (args.depth !== undefined) throw new McpToolError('INVALID_ARGUMENT', '`depth` goes with `refs: \"impact\"`', { field: 'depth' })
+        if (args.limit !== undefined) throw new McpToolError('INVALID_ARGUMENT', '`refs: \"explain\"` has fixed list sizes: leave out `limit`', { field: 'limit' })
+        if (!work || !resources) throw new Error('compound scope was not resolved')
+        return explainAnswer(vaultId ? { vaultId } : { repositoryId: repositoryId!, vaultIds: resources.vaultIds }, refsArgs, work)
       }
       refsArguments({ ...refsArgs, refs: args.refs })
       if (repositoryId) await requireRepositoryAccess(repositoryId)

@@ -62,7 +62,12 @@ function expiresAtAfter(days: number): string {
 }
 
 // Tools a vault-pinned token can reach at all; account-only tools would always be refused.
-const VAULT_TOOL_SCOPES: Partial<Record<McpToolInfo['scope'], true>> = { vault: true, 'vault-or-account': true, 'vault-or-repo': true }
+const VAULT_TOOL_SCOPES: Partial<Record<McpToolInfo['scope'], true>> = {
+  vault: true,
+  'vault-or-account': true,
+  'vault-or-repo': true,
+  'vault-or-repo-or-account': true,
+}
 
 /**
  * Copy differs by scope because the blast radius does: a vault-scoped token
