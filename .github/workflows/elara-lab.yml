@@ -236,6 +236,24 @@ jobs:
         with:
           mcp_rate_limit: ${{ inputs.mcp_rate_limit || '600' }}
 
+      # Reuse the image already built above; visual checks must not rebuild a different UI.
+      - name: Capture built UI and source provenance
+        if: github.event_name == 'pull_request'
+        env:
+          PR_NUMBER: ${{ github.event.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: node .github/scripts/lab-ui-preview.mjs
+
+      - name: Upload built UI and source provenance
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: lab-ui-preview
+          path: lab-ui-preview/
+          include-hidden-files: true
+          retention-days: 30
+
       - name: Install lab dependencies (@hocuspocus/provider, yjs, playwright)
         working-directory: lab
         run: bun install --frozen-lockfile
