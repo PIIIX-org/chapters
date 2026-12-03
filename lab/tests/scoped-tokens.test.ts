@@ -325,6 +325,28 @@ async function waitIndexed(ctx: LabContext, repoIds: string[]) {
   }
 }
 
+async function waitCapabilityNoteIdle(ctx: LabContext, vaultId: string): Promise<void> {
+  const t0 = Date.now()
+  for (;;) {
+    const [note] = await ctx.docker.psqlRows<{ ready: boolean }>(`
+      select
+        exists (select 1 from blocks b where b.owner_type = 'note' and b.owner_id = n.id
+          and b.owner_version = n.seq::text and b.embedding is not null)
+        and exists (select 1 from jobs j where j.kind = 'embed_note'
+          and j.payload->>'noteId' = n.id::text and j.payload->>'seq' = n.seq::text
+          and j.done_at is not null and j.last_error is null)
+        and not exists (select 1 from jobs j where (j.done_at is null or j.last_error is not null)
+          and ((j.kind = 'embed_note' and j.payload->>'noteId' = n.id::text)
+            or (j.kind = 'semantic_edges' and j.payload->>'nodeType' = 'note' and j.payload->>'nodeId' = n.id::text)))
+        as ready
+      from notes n where n.vault_id = '${vaultId}' and n.path = 'docs/cap' and n.deleted_at is null`)
+    // Current blocks precede semantic refresh and durable completion, all of which advance the vault epoch.
+    if (note?.ready) return
+    if (Date.now() - t0 > 30_000) throw new Error('capability note index jobs did not settle')
+    await Bun.sleep(3_000)
+  }
+}
+
 async function vaultFixture(acct: McpClient, id: string, name: string, marker: string): Promise<Omit<VaultFixture, 'shareId' | 'perspectiveId'>> {
   const note = (path: string) => acct.must('create_note', { vaultId: id, path, frontmatter: { type: 'concepts', title: path }, body: `${marker}\n${path}` })
   await note('concepts/lab-scope-probe')
@@ -481,6 +503,7 @@ const test: LabTest = {
     // ---- capabilities set at mint time (#548): access level, tool allow-list, expiry
     const capVault = await ctx.createVault('admin', 'lab-scope-capabilities')
     await acct.must('create_note', { vaultId: capVault.id, type: 'docs', name: 'cap', body: 'capability probe' })
+    await waitCapabilityNoteIdle(ctx, capVault.id)
     const reader = ctx.mcp((await ctx.mintToken('admin', 'lab cap read-only', 'vault', { vaultId: capVault.id, access: 'read' })).token, 'cap-read')
     const limited = ctx.mcp(
       (await ctx.mintToken('admin', 'lab cap allow-list', 'vault', { vaultId: capVault.id, allowedTools: ['read_note'] })).token,
