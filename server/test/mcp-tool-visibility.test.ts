@@ -23,9 +23,9 @@ const clients: Client[] = []
 const RANK: Record<Access, number> = { read: 0, write: 1, admin: 2 }
 // The tool scopes each connection scope reaches; mcp-scope.test.ts proves the others are refused.
 const REACH: Record<'account' | 'vault' | 'repository', Array<McpToolInfo['scope']>> = {
-  account: ['account', 'vault', 'vault-or-account', 'repository', 'repository-or-account', 'vault-or-repo'],
-  vault: ['vault', 'vault-or-account', 'vault-or-repo'],
-  repository: ['repository', 'repository-or-account', 'vault-or-repo'],
+  account: ['account', 'vault', 'vault-or-account', 'repository', 'repository-or-account', 'vault-or-repo', 'vault-or-repo-or-account'],
+  vault: ['vault', 'vault-or-account', 'vault-or-repo', 'vault-or-repo-or-account'],
+  repository: ['repository', 'repository-or-account', 'vault-or-repo', 'vault-or-repo-or-account'],
 }
 
 /** A string field of a JSON response body. */
@@ -112,8 +112,8 @@ describe('tools/list shows only the tools a token can call (#641)', () => {
   it('a vault-pinned token lists no account-only, repository or admin tools', async () => {
     const names = await listed(await mint({ name: 'vis-vault-write', scope: 'vault', vaultId }))
     expect(names).toEqual(callable('vault', 'write'))
-    expect(names).toEqual(expect.arrayContaining(['read_note', 'create_note', 'search', 'save_graph_perspective']))
-    for (const hidden of ['list_vaults', 'share_vault', 'delete_vault', 'browse_repository', 'find_symbols']) {
+    expect(names).toEqual(expect.arrayContaining(['read_note', 'create_note', 'search', 'save_graph_perspective', 'find_symbols']))
+    for (const hidden of ['list_vaults', 'share_vault', 'delete_vault', 'browse_repository']) {
       expect(names).not.toContain(hidden)
     }
   })

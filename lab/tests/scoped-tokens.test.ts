@@ -509,17 +509,31 @@ const test: LabTest = {
     ]
     // The reader profile on a vault pin (#428): the vault-reachable reader tools only, and a
     // tool outside the profile is refused even though the token's write access would allow it.
-    const READER_ON_VAULT = ['browse_vault', 'find_graph_path', 'graph', 'grep', 'orient', 'read_note', 'search']
+    const catalog = await ctx.rest('admin').must<Array<{ name: string; scope: string; capability: string; profile: string }>>('GET', '/api/mcp-connections/tools')
+    const vaultScopes: Record<string, true> = { vault: true, 'vault-or-account': true, 'vault-or-repo': true, 'vault-or-repo-or-account': true }
+    const readerOnVault = catalog
+      .filter((t) => t.profile === 'reader' && t.capability === 'read' && vaultScopes[t.scope] === true)
+      .map((t) => t.name).sort()
     const readerListed = (await readerProfile.listTools()).map((t) => t.name).sort()
+    const noteExplanation = await readerProfile.call('find_symbols', { query: 'docs/cap', refs: 'explain' })
+    const explainedSource = (noteExplanation.json as { note?: { source?: { vaultId?: string; path?: string } } } | undefined)?.note?.source
+    const explainsPinnedNote = noteExplanation.ok && explainedSource?.vaultId === capVault.id && explainedSource.path === 'docs/cap'
     capChecks.push(
       {
         name: 'reader-profile token: tools/list is the reader tools a vault pin reaches',
-        expected: READER_ON_VAULT.join(', '),
+        expected: readerOnVault.join(', '),
         actual: readerListed.join(', '),
-        ok: readerListed.join(',') === READER_ON_VAULT.join(','),
-        severity: readerListed.join(',') === READER_ON_VAULT.join(',') ? 'info' : 'high',
+        ok: readerListed.join(',') === readerOnVault.join(','),
+        severity: readerListed.join(',') === readerOnVault.join(',') ? 'info' : 'high',
       },
       allowed('reader-profile token: read_note works', await readerProfile.call('read_note', { path: 'docs/cap' })),
+      {
+        name: 'reader-profile token: compound note explanation stays in its vault',
+        expected: `docs/cap source qualified by vault ${capVault.id}`,
+        actual: noteExplanation.text.slice(0, 240),
+        ok: explainsPinnedNote ? true : noteExplanation.httpStatus === 0 ? null : false,
+        severity: explainsPinnedNote ? 'info' : 'high',
+      },
       refused('reader-profile token: delete_note (admin profile) refused', await readerProfile.call('delete_note', { path: 'docs/cap' }), /delete_note needs the admin profile; this connection has the reader profile/),
       refused('reader-profile token: edit_note (writer profile) refused', await readerProfile.call('edit_note', { path: 'docs/cap', body: 'overwritten' }), /edit_note needs the writer profile/),
     )
