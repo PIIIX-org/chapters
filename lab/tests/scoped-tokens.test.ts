@@ -149,7 +149,9 @@ function argsFor(tool: string, fx: Fixtures, v: VaultFixture | undefined, r: Rep
       v
         ? { vaultId, source: v.probe, target: v.renameFrom }
         : { repositoryId, source: r?.files[0] ?? 'README.md', target: r?.files[1] ?? 'README.md' },
-    find_symbols: () => ({ query: 'function', repositoryId, limit: 50 }),
+    find_symbols: () => v
+      ? { query: v.probe, vaultId, refs: 'explain' }
+      : { query: 'function', repositoryId, limit: 50 },
     browse_repository: () => ({ repositoryId }),
     read_file: () => ({ repositoryId, path: r?.files[0] ?? 'README.md' }),
     repository_status: () => ({ repositoryId }),
@@ -251,7 +253,10 @@ function buildCases(tools: ToolInfo[], fx: Fixtures): Case[] {
         delete args.repositoryId
         add('omitted', args, fits && !policy ? 'allow' : 'deny', policy)
         // `everywhere: true` (search, find_symbols) is an account-wide surface by definition.
-        if ('everywhere' in props) add('account-surface', { ...args, everywhere: true }, 'deny')
+        if ('everywhere' in props) {
+          const surfaceArgs = t.name === 'find_symbols' ? argsFor(t.name, fx, undefined, undefined, t.inputSchema) : args
+          add('account-surface', { ...surfaceArgs, everywhere: true }, 'deny')
+        }
       }
     }
   }
@@ -325,7 +330,7 @@ async function waitIndexed(ctx: LabContext, repoIds: string[]) {
   }
 }
 
-async function waitCapabilityNoteIdle(ctx: LabContext, vaultId: string): Promise<void> {
+async function waitNoteJobsIdle(ctx: LabContext, vaultId: string, path: string): Promise<void> {
   const t0 = Date.now()
   for (;;) {
     const [note] = await ctx.docker.psqlRows<{ ready: boolean }>(`
@@ -335,14 +340,15 @@ async function waitCapabilityNoteIdle(ctx: LabContext, vaultId: string): Promise
         and exists (select 1 from jobs j where j.kind = 'embed_note'
           and j.payload->>'noteId' = n.id::text and j.payload->>'seq' = n.seq::text
           and j.done_at is not null and j.last_error is null)
-        and not exists (select 1 from jobs j where (j.done_at is null or j.last_error is not null)
-          and ((j.kind = 'embed_note' and j.payload->>'noteId' = n.id::text)
-            or (j.kind = 'semantic_edges' and j.payload->>'nodeType' = 'note' and j.payload->>'nodeId' = n.id::text)))
+        and not exists (select 1 from jobs j join notes related on related.vault_id = n.vault_id
+          and ((j.kind = 'embed_note' and j.payload->>'noteId' = related.id::text)
+            or (j.kind = 'semantic_edges' and j.payload->>'nodeType' = 'note' and j.payload->>'nodeId' = related.id::text))
+          where j.done_at is null or j.last_error is not null)
         as ready
-      from notes n where n.vault_id = '${vaultId}' and n.path = 'docs/cap' and n.deleted_at is null`)
+      from notes n where n.vault_id = '${vaultId}' and n.path = '${path.replace(/'/g, "''")}' and n.deleted_at is null`)
     // Current blocks precede semantic refresh and durable completion, all of which advance the vault epoch.
     if (note?.ready) return
-    if (Date.now() - t0 > 30_000) throw new Error('capability note index jobs did not settle')
+    if (Date.now() - t0 > 30_000) throw new Error('scope note index jobs did not settle')
     await Bun.sleep(3_000)
   }
 }
@@ -432,6 +438,9 @@ const test: LabTest = {
       globalPerspectiveId,
     }
 
+    await waitNoteJobsIdle(ctx, P.id, P.probe)
+    await waitNoteJobsIdle(ctx, O.id, O.probe)
+
     // Leak markers: every vault/repo id on the instance except the token's own pin (other tests'
     // repos and vaults included), the other-vault body marker and the global perspective.
     const allVaults = await ctx.docker.psqlRows<{ id: string }>('select id from vaults')
@@ -503,7 +512,7 @@ const test: LabTest = {
     // ---- capabilities set at mint time (#548): access level, tool allow-list, expiry
     const capVault = await ctx.createVault('admin', 'lab-scope-capabilities')
     await acct.must('create_note', { vaultId: capVault.id, type: 'docs', name: 'cap', body: 'capability probe' })
-    await waitCapabilityNoteIdle(ctx, capVault.id)
+    await waitNoteJobsIdle(ctx, capVault.id, 'docs/cap')
     const reader = ctx.mcp((await ctx.mintToken('admin', 'lab cap read-only', 'vault', { vaultId: capVault.id, access: 'read' })).token, 'cap-read')
     const limited = ctx.mcp(
       (await ctx.mintToken('admin', 'lab cap allow-list', 'vault', { vaultId: capVault.id, allowedTools: ['read_note'] })).token,
@@ -557,6 +566,7 @@ const test: LabTest = {
         ok: explainsPinnedNote ? true : noteExplanation.httpStatus === 0 ? null : false,
         severity: explainsPinnedNote ? 'info' : 'high',
       },
+      refused('reader-profile token: legacy code symbols remain repository-only', await readerProfile.call('find_symbols', { query: 'function', limit: 50 }), /scoped to a vault, not a repository/),
       refused('reader-profile token: delete_note (admin profile) refused', await readerProfile.call('delete_note', { path: 'docs/cap' }), /delete_note needs the admin profile; this connection has the reader profile/),
       refused('reader-profile token: edit_note (writer profile) refused', await readerProfile.call('edit_note', { path: 'docs/cap', body: 'overwritten' }), /edit_note needs the writer profile/),
     )
