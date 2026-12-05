@@ -20,6 +20,7 @@ const FILLER = new Set(
   "where is are the a an defined definition declared implemented implementation of find show me locate function class method interface type symbol what does in code for where's file".split(' '),
 )
 const TERM = /^[\p{L}\p{N}_$.:/-]{3,200}$/u
+const IDENTIFIER_TERM = /^[\p{L}\p{N}_$.:/-]{1,200}$/u
 const EDGES = /^[^\p{L}\p{N}_$/.:-]+|[^\p{L}\p{N}_$/]+$/gu
 
 export interface Routed {
@@ -43,15 +44,15 @@ export function hasIdentifierIntent(query: string): boolean {
   return /[\s`]/.test(query.trim())
 }
 
-/** The one term a query asks for, or null: backticked, or the only word left once the filler words are dropped. */
-export function routeTerm(query: string): string | null {
+/** The one term a query asks for. A forced identifier also accepts short names and a literal filler word. */
+export function routeTerm(query: string, explicitIdentifier = false): string | null {
   const words = query.trim().split(/\s+/).filter(Boolean)
   if (words.length === 0 || words.length > MAX_WORDS) return null
   // The words that are not filler; a backticked token is the term when nothing else is left (`who calls \`X\`` asks for callers, not for X).
-  const left = words.filter((w) => !FILLER.has(w.toLowerCase().replace(/[?!.,;:`]+$/, '')))
+  const left = explicitIdentifier && words.length === 1 ? words : words.filter((w) => !FILLER.has(w.toLowerCase().replace(/[?!.,;:`]+$/, '')))
   if (left.length !== 1) return null
   const term = left[0]!.replace(/^`([^`]+)`$/, '$1').replace(EDGES, '').replace(/^\.?\//, '')
-  return TERM.test(term) ? term : null
+  return (explicitIdentifier ? IDENTIFIER_TERM : TERM).test(term) ? term : null
 }
 
 const uuids = (ids: readonly string[]) => sql`${`{${ids.join(',')}}`}::uuid[]`
@@ -72,7 +73,7 @@ export async function routeQuery(
   if (route === 'conceptual') return null
   const requestedRoute = route
   const question = route === 'structural' ? classifyStructural(query) : null
-  const term = question?.term ?? routeTerm(query)
+  const term = question?.term ?? routeTerm(query, !automatic && route === 'identifier')
   if (term === null || (route === 'structural' && question === null)) return { route: requestedRoute, fallback: true }
   const lower = term.toLowerCase()
   const [fileClauses, noteClauses, symbolClauses] = [fileFilter(filters), noteFilter(filters), symbolFilter(filters)]
