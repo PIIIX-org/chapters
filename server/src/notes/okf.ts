@@ -94,12 +94,17 @@ export type OkfRefusal = 'invalid' | 'exists'
 
 /** A note the OKF rules refuse; `rule` is the rule it broke when one names it (the slug regex). */
 export class OkfValidationError extends Error {
+  readonly refusal: OkfRefusal
+  readonly rule?: string
+
   constructor(
     message: string,
-    readonly refusal: OkfRefusal = 'invalid',
-    readonly rule?: string,
+    refusal: OkfRefusal = 'invalid',
+    rule?: string,
   ) {
     super(message)
+    this.refusal = refusal
+    this.rule = rule
   }
 }
 

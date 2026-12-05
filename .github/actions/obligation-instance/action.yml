@@ -1,0 +1,120 @@
+name: Obligation collector
+description: Run one approved 675 instance or its file-only aggregate with the existing official executor.
+inputs:
+  approval:
+    description: Unchanged owner approval JSON; execution provenance is stored separately.
+    required: true
+  instance:
+    description: Instance 1, 2 or 3; empty for aggregate mode.
+    default: ''
+  mode:
+    description: instance or aggregate
+    default: instance
+runs:
+  using: composite
+  steps:
+    - name: Retain authority and bind execution provenance
+      shell: bash
+      env:
+        APPROVAL_JSON: ${{ inputs.approval }}
+        INSTANCE: ${{ inputs.instance }}
+        MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        mkdir -p bench-results
+        printf 'mode=%s instance=%s\n' "$MODE" "$INSTANCE" > bench-results/obligations-ci.log
+        case "$MODE:$INSTANCE" in instance:1|instance:2|instance:3|aggregate:) ;; *) echo 'invalid collector mode/instance'; exit 1 ;; esac
+        printf '%s' "$APPROVAL_JSON" > "$RUNNER_TEMP/675-approval.json"
+        bun --no-install -e 'await Bun.write(`${process.env.RUNNER_TEMP}/675-plan.json`, JSON.stringify({runId:process.env.GITHUB_RUN_ID,runAttempt:Number(process.env.GITHUB_RUN_ATTEMPT),jobNames:["Obligations 675 (1)","Obligations 675 (2)","Obligations 675 (3)"]}))'
+        {
+          echo 'BENCH_OBLIGATIONS_MANIFEST=benchmarks/fixtures/675-nonholdout-v3.json'
+          echo "BENCH_OBLIGATIONS_APPROVAL=$RUNNER_TEMP/675-approval.json"
+          echo "BENCH_OBLIGATIONS_PLAN=$RUNNER_TEMP/675-plan.json"
+          echo "BENCH_OBLIGATIONS_INSTANCE=$INSTANCE"
+          echo 'COMPOSE=docker compose -f docker-compose.yml -f lab/docker-compose.lab.yml'
+        } >> "$GITHUB_ENV"
+
+    - name: Shared source and approval preflight before dependencies or app
+      id: preflight
+      shell: bash
+      env:
+        BENCH_OBLIGATIONS_PREFLIGHT: '1'
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        bun --no-install benchmarks/run.ts 2>&1 | tee bench-results/obligations-preflight.log
+
+    - name: Bind exact retained instance paths
+      id: result-paths
+      if: inputs.mode == 'aggregate'
+      shell: bash
+      run: |
+        bun --no-install -e 'import {appendFileSync} from "node:fs"; const a=JSON.parse(await Bun.file(process.env.BENCH_OBLIGATIONS_APPROVAL).text()); const d=`675-${a.sourceCommit.slice(0,12)}-${a.collectorFingerprint.slice(0,12)}`; const files=[1,2,3].map(i=>`obligation-runs/obligations-675-${process.env.GITHUB_RUN_ID}-${process.env.GITHUB_RUN_ATTEMPT}-${i}/${d}/instance-${i}.json`); appendFileSync(process.env.GITHUB_ENV,`BENCH_OBLIGATIONS_RESULTS=${files.join(",")}\n`)'
+
+    - uses: pnpm/action-setup@v6
+    - uses: actions/setup-node@v7
+      with:
+        node-version: 24
+        cache: pnpm
+    - name: Install the existing frozen host dependencies
+      id: install
+      shell: bash
+      run: pnpm install --frozen-lockfile
+
+    - name: Download only this attempt's retained instances
+      if: inputs.mode == 'aggregate'
+      uses: actions/download-artifact@v8
+      with:
+        pattern: obligations-675-${{ github.run_id }}-${{ github.run_attempt }}-*
+        path: obligation-runs
+
+    - name: Existing official isolated Lab instance
+      id: lab
+      if: inputs.mode == 'instance'
+      uses: ./.github/actions/lab-instance
+
+    - name: Existing official collector entry
+      if: inputs.mode == 'instance'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        bun --no-install benchmarks/run.ts 2>&1 | tee bench-results/obligations-instance.log
+
+    - name: Existing file-only aggregate, including missing-instance failures
+      if: always() && inputs.mode == 'aggregate' && steps.preflight.outcome == 'success' && steps.result-paths.outcome == 'success' && steps.install.outcome == 'success'
+      shell: bash
+      run: |
+        set -euo pipefail
+        bun --no-install benchmarks/run.ts 2>&1 | tee bench-results/obligations-aggregate.log
+
+    - name: Retain owned compose diagnostics
+      if: always() && (steps.lab.outcome == 'success' || steps.lab.outcome == 'failure' || steps.lab.outcome == 'cancelled')
+      shell: bash
+      run: |
+        mkdir -p bench-results
+        $COMPOSE ps -a > bench-results/compose-ps.txt 2>&1 || true
+        $COMPOSE logs --no-color --timestamps > bench-results/compose.log 2>&1 || true
+
+    - name: Stop the owned disposable Lab and volumes
+      if: always() && (steps.lab.outcome == 'success' || steps.lab.outcome == 'failure' || steps.lab.outcome == 'cancelled')
+      shell: bash
+      run: |
+        set -euo pipefail
+        $COMPOSE down -v 2>&1 | tee bench-results/compose-cleanup.log
+
+    - name: Redact retained evidence before upload
+      id: redact
+      if: always()
+      shell: bash
+      run: bun --no-install lab/redact.ts bench-results
+
+    - name: Upload distinct instance or aggregate evidence
+      if: always() && steps.redact.outcome == 'success'
+      uses: actions/upload-artifact@v7
+      with:
+        name: obligations-675-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.mode == 'aggregate' && 'aggregate' || inputs.instance }}
+        path: bench-results/
+        if-no-files-found: error
+        retention-days: 90

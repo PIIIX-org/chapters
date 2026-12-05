@@ -103,7 +103,7 @@ export function stringField(json: unknown, key: string): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
-function parseRpcBody(text: string): RpcBody | undefined {
+export function parseRpcBody(text: string): RpcBody | undefined {
   // JSON response mode; fall back to an SSE frame in case the server streams.
   const direct = parseJson(text)
   const value =
@@ -119,19 +119,33 @@ function parseRpcBody(text: string): RpcBody | undefined {
 }
 
 export class McpClient {
+  readonly baseUrl: string
+  readonly token: string
+  readonly label: string
+  readonly path: string
+  readonly retry429: boolean
+
   constructor(
-    readonly baseUrl: string,
-    readonly token: string,
+    baseUrl: string,
+    token: string,
     /** Free-form name used in the call log (e.g. 'admin-account', 'vault-pinned'). */
-    readonly label = 'mcp',
-    readonly path = '/mcp',
-  ) {}
+    label = 'mcp',
+    path = '/mcp',
+    retry429 = true,
+  ) {
+    this.baseUrl = baseUrl
+    this.token = token
+    this.label = label
+    this.path = path
+    this.retry429 = retry429
+  }
 
   async rpc(method: string, params: unknown = {}, timeoutMs = 180_000) {
     let retries429 = 0
     for (;;) {
       const t0 = performance.now()
       let res: Response
+      let text: string
       try {
         res = await fetch(this.baseUrl + this.path, {
           method: 'POST',
@@ -143,12 +157,12 @@ export class McpClient {
           body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
           signal: AbortSignal.timeout(timeoutMs),
         })
+        text = await res.text()
       } catch (err) {
         return { status: 0, body: undefined, text: String(err), ms: performance.now() - t0, retries429 }
       }
-      const text = await res.text()
       const ms = performance.now() - t0
-      if (res.status === 429 && retries429 < 8) {
+      if (res.status === 429 && this.retry429 && retries429 < 8) {
         retries429++
         await Bun.sleep(Math.min(30_000, 1_000 * 2 ** retries429))
         continue
