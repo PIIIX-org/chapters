@@ -43,6 +43,7 @@ beforeAll(async () => {
     { path: 'src/frontmatter.test.ts', content: 'import { parseFrontmatter } from \"./notes/frontmatter.js\";\nexport function check() { return parseFrontmatter(\"test\") }\n' },
     { path: 'src/empty.ts', content: '' },
     { path: 'src/modules.ts', content: 'import \"./empty.js\";\nimport \"./notes/frontmatter.js\";\n' },
+    { path: 'src/literal-identifiers.ts', content: 'export function find(): number { return 1 }\nexport function x(): number { return 2 }\nexport function id(): number { return 3 }\n' },
     { path: 'docs/readme.md', content: '# Readme\n\nparseFrontmatter is described in the frontmatter module.\n' },
   ]
   await syncRepositoryFiles(repoId, files, files.map((f) => f.path))
@@ -240,6 +241,45 @@ describe('structural routes and public overrides', () => {
     expect((await app.inject({ method: 'GET', url: `/api/repositories/${repoId}/search?q=parse&route=fuzzy`, headers: { cookie } })).statusCode).toBe(400)
     resetRateLimits()
     expect((await agent.callTool({ name: 'search', arguments: { repositoryId: repoId, query: 'parse', route: 'fuzzy' } })).isError).toBe(true)
+  })
+
+  it.each([
+    ['find', 'find', 1],
+    ['x', 'x', 2],
+    ['id', 'id', 3],
+    ['`find`', 'find', 1],
+    ['`x`', 'x', 2],
+    ['`id`', 'id', 3],
+  ] as const)('an explicit identifier keeps literal %s through REST and MCP', async (query, symbolName, line) => {
+    const rest = await app.inject({
+      method: 'GET',
+      url: `/api/repositories/${repoId}/search?q=${encodeURIComponent(query)}&symbols=true&route=identifier`,
+      headers: { cookie },
+    })
+    resetRateLimits()
+    const response = await agent.callTool({
+      name: 'search',
+      arguments: { repositoryId: repoId, query, symbols: true, route: 'identifier', budget_tokens: 1500 },
+    })
+    const expected = {
+      route: 'identifier',
+      confidence: 1,
+      results: [{ resourceType: 'symbol', path: 'src/literal-identifiers.ts', symbolName, startLine: line, endLine: line }],
+    }
+    expect.soft(rest.statusCode).toBe(200)
+    expect.soft(rest.json()).toMatchObject(expected)
+    expect.soft(response.isError).not.toBe(true)
+    const text = (response.content as Array<{ text: string }>)[0]!.text
+    expect.soft(JSON.parse(text)).toMatchObject(expected)
+    expect(text.length).toBeLessThanOrEqual(6000)
+  })
+
+  it.each(['find', 'x', 'id'])('automatic literal %s keeps the original conceptual bytes', async (query) => {
+    const baseline = await searchNotes(code, query, 10, {}, { includeSymbols: true, route: false })
+    const automatic = await ask(query)
+    expect(JSON.stringify(automatic)).toBe(JSON.stringify(baseline))
+    expect(automatic).not.toHaveProperty('route')
+    expect(automatic).not.toHaveProperty('attempted_route')
   })
 
   it('bounds graph work and outlines, and reports source caps separately from budget packing', async () => {
