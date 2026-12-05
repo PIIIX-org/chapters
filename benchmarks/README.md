@@ -305,21 +305,39 @@ The opt-in mode uses the same `benchmarks/run.ts` entry point, but does not load
 the other question suites. It requires the existing official isolated
 GitHub-hosted lab, actually merged separate app/collector PRs, matching
 checkout/event/app commits, and an explicit hash-bound approval receipt.
-It never installs, starts or restarts a runtime.
+The official dispatch is off when `obligations_approval` is empty; a nonempty
+unchanged owner JSON selects three named serial jobs and file-only aggregation.
+That one-run topology is an implementation choice, not a new frozen-cohort rule.
+Cold source preflight verifies merged ancestors and fingerprints before dependency
+installation or app setup. Actual installed YAML must produce the same fingerprint.
+Public job metadata then proves successful serial predecessors and a fresh app
+container started within the current job before acquisition.
+The collector CLI never installs, starts or restarts the app service; the official
+launcher reuses the existing isolated lab action only after source preflight.
+Its owned fixture notes use the store's existing import semantics on their first
+creation, preserving the frozen canonical bytes and revision without a public
+import flag or later rewrite. File/directory projections, blocks and related jobs
+must be current and error-free before pre-arm. The helper program and its app
+entry sources are fingerprint-bound; the actual approved app commit binds their
+remaining dependencies.
 
 | variable | meaning |
 |---|---|
 | `BENCH_OBLIGATIONS_MANIFEST` | `benchmarks/fixtures/675-nonholdout-v3.json` |
-| `BENCH_OBLIGATIONS_APPROVAL` | JSON containing `manifestSha256`, `collectorFingerprint`, `sourceCommit`, actual `appPR`/`appMerge` and `collectorPR`/`collectorMerge`, and the approval `approvalURL` permalink |
+| `BENCH_OBLIGATIONS_APPROVAL` | Byte-preserved owner JSON: `manifestSha256`, `collectorFingerprint`, `sourceCommit`, actual `appPR`/`appMerge` and `collectorPR`/`collectorMerge`, and the approval `approvalURL` permalink |
+| `BENCH_OBLIGATIONS_PLAN` | Separate runtime provenance JSON: `{runId, runAttempt, jobNames: [first, second, third]}` from actual workflow metadata; not owner authority |
+| `BENCH_OBLIGATIONS_PREFLIGHT` | `1` runs the same source/approval gate without installed dependencies, app, lab environment or instance; valid for the aggregate job too |
 | `BENCH_OBLIGATIONS_INSTANCE` | One fresh serial job, `1`, `2` or `3`; arm orders are compound/control, control/compound, compound/control |
-| `BENCH_OBLIGATIONS_RESULTS` | File-only aggregation: comma-separated retained results from all three jobs, with each adjacent `instance-N-prearm.json` |
+| `BENCH_OBLIGATIONS_RESULTS` | File-only aggregation: comma-separated retained results from all three jobs, each with adjacent pre-arm and successful cleanup receipts |
 
 Each job creates one isolated owner/repository/two-note vault and two fresh
 reader-account connections. Static annotations and source bytes must match the
 actual extraction before a hash-bound pre-arm receipt is written. Only clipped
 joined text informs requests or evidence; opaque cursors drain in order.
-Reader connections are revoked and the host checkout removed. Controlled public
-fixture data remains available for proof inspection until normal lab teardown.
+Every owned reader revocation is attempted even if an earlier attempt fails;
+the host checkout is removed. Completed/partial results and primary/cleanup
+failures remain on disk. Failed cleanup cannot pass aggregation. Controlled
+public fixture data remains available until normal lab teardown.
 
 Results retain the old first/all-gold line metrics separately from full
 source-qualified obligations. Official response estimate `R` remains unchanged.
@@ -328,8 +346,12 @@ charges actual canonical question/scope, returned tool definitions/instructions,
 and each request once; it is not the stop budget or a provider-token count.
 
 Artifacts are under `bench-results/675-<source>-<collector>/instance-N*.json`.
-Aggregation rejects reused app containers, changed source/Q/S, missing cases and
-inconsistent ledgers. All nine episodes per arm must be fully correct before
+Aggregation reconstructs the private obligations from immutable source bytes
+and validated setup IDs, derives Q/S from the frozen public case and actual
+bootstrap metadata, then replays every charged visible observation through
+the fixed procedure. It rejects asserted facts/completion without trace
+evidence, reused app containers/jobs, changed source/Q/S, missing cases,
+failed cleanup and inconsistent ledgers. All nine episodes per arm must be fully correct before
 strictly lower aggregate calls, `R` and `C` can pass; per-case ties/increases stay
 visible. These are protocol-development results, not publishable baseline,
 native/provider/hardware claims or whole #675/#1122/Phase-3 acceptance.

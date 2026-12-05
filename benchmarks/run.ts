@@ -25,7 +25,7 @@ import { aggregate, exactAtK, linePrecisionRecall, pairedTokensToGold, type Aggr
 import { CAPS, GREP, missCost, runElara, runGrep, type ElaraTools, type PolicyRun } from './lib/policies.ts'
 import { fingerprint, judgments, parseGold, validateSuite, type Question, type Suite } from './lib/questions.ts'
 import { fileReader, grepTools } from './lib/ripgrep.ts'
-import { aggregateObligationFiles, runObligationBenchmark } from './lib/obligation-run.ts'
+import { checkoutPinnedTree } from './lib/checkout.ts'
 
 const SEARCH_LIMIT = 10
 /**
@@ -57,30 +57,32 @@ async function git(args: string[]): Promise<string> {
 
 /** The pinned tree at workDir/<suite>, without .git (both policies see exactly these files). */
 async function checkout(s: Pick<Suite, 'suite' | 'repo'>): Promise<string> {
-  const dir = join(workDir, s.suite)
-  rmSync(dir, { recursive: true, force: true })
-  mkdirSync(dir, { recursive: true })
-  await git(['-C', dir, 'init', '-q'])
-  await git(['-C', dir, 'fetch', '-q', '--depth', '1', s.repo.url, s.repo.commit])
-  await git(['-C', dir, '-c', 'advice.detachedHead=false', 'checkout', '-q', 'FETCH_HEAD'])
-  const head = await git(['-C', dir, 'rev-parse', 'HEAD'])
-  if (head !== s.repo.commit) throw new Error(`${s.suite}: checked out ${head}, expected ${s.repo.commit}`)
-  rmSync(join(dir, '.git'), { recursive: true, force: true })
-  return dir
+  return checkoutPinnedTree(workDir, s, git)
 }
 
 if (process.env.BENCH_OBLIGATIONS_RESULTS) {
+  const { aggregateObligationFiles } = await import('./lib/obligation-run.ts')
   const manifestFile = process.env.BENCH_OBLIGATIONS_MANIFEST
   if (!manifestFile) throw new Error('Aggregation requires the exact frozen V3 manifest, not benchmark holdouts')
-  const accepted = aggregateObligationFiles(manifestFile, process.env.BENCH_OBLIGATIONS_RESULTS.split(','), HARNESS, outDir)
+  const accepted = await aggregateObligationFiles(manifestFile, process.env.BENCH_OBLIGATIONS_RESULTS.split(','), HARNESS, outDir)
   console.log(JSON.stringify(accepted, null, 2))
   if (!accepted.accepted) process.exitCode = 1
+} else if (process.env.BENCH_OBLIGATIONS_PREFLIGHT === '1') {
+  const manifestFile = process.env.BENCH_OBLIGATIONS_MANIFEST
+  if (!manifestFile) throw new Error('Preflight requires the exact frozen V3 manifest')
+  const { preflightObligationBenchmark } = await import('./lib/obligation-preflight.ts')
+  const receipt = await preflightObligationBenchmark({
+    manifestFile, approvalFile: process.env.BENCH_OBLIGATIONS_APPROVAL,
+    planFile: process.env.BENCH_OBLIGATIONS_PLAN, harness: HARNESS, outDir,
+  }, git, Bun.YAML.parse(readFileSync('pnpm-lock.yaml', 'utf8')))
+  console.log(JSON.stringify(receipt, null, 2))
 } else if (process.env.BENCH_OBLIGATIONS_MANIFEST) {
+  const { runObligationBenchmark } = await import('./lib/obligation-run.ts')
   const env = loadEnv()
   assertLabBaseUrl(env.baseUrl)
   await runObligationBenchmark({
     ctx: new LabContext(env, 'bench-675', 'full'), manifestFile: process.env.BENCH_OBLIGATIONS_MANIFEST,
-    approvalFile: process.env.BENCH_OBLIGATIONS_APPROVAL, harness: HARNESS, checkout, outDir,
+    approvalFile: process.env.BENCH_OBLIGATIONS_APPROVAL, planFile: process.env.BENCH_OBLIGATIONS_PLAN, harness: HARNESS, checkout, outDir,
   })
 } else {
 const all = readdirSync(QUESTIONS_DIR)

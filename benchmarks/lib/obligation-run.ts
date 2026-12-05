@@ -1,13 +1,18 @@
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import type { LabContext } from '../../lab/lib/context.ts'
 import { canonicalJson } from './obligation-accounting.ts'
-import { evaluateEvidence } from './obligation-evidence.ts'
-import { acceptObligationInstances, runObligationEpisode, type ObligationInstanceResult } from './obligation-episode.ts'
-import { assertObligationAdmission, cleanupObligationConnections, OBLIGATION_MANIFEST_APPROVAL, OBLIGATION_MANIFEST_SHA256, obligationCollectorFingerprint, obligationSnapshot, prepareObligationFixture, readObligationManifest, verifyObligationSource, type ObligationApproval, type OwnedObligationResources } from './obligation-fixture.ts'
+import { admitObligationInstance, revalidateObligationIdentity } from './obligation-admission.ts'
+import { compareObligationInstances, replayObligationEpisode, runObligationEpisode, type ObligationInstanceResult } from './obligation-episode.ts'
+import { obligationSnapshot, prepareObligationFixture, verifyObligationSource } from './obligation-fixture.ts'
+import type { OwnedObligationResources } from './obligation-note-fixture.ts'
+import { readObligationInputs, readObligationInstance, type ObligationInputOptions } from './obligation-inputs.ts'
+import { OBLIGATION_MANIFEST_APPROVAL, OBLIGATION_MANIFEST_SHA256, obligationCollectorFingerprint, readObligationManifest } from './obligation-source.ts'
+import { finalizeObligationInstance, type CompletedObligationInstance } from './obligation-lifecycle.ts'
+import { publicObligationCases, reconstructObligationContext, validateObligationCohort, validateObligationPrearm, type ObligationPrearmReceipt } from './obligation-receipt.ts'
 import { OBLIGATION_CAPS } from './obligation-policy.ts'
-import type { ExpectedCase, PublicCase } from './obligation-types.ts'
+import type { ExpectedCase } from './obligation-types.ts'
 import type { Suite } from './questions.ts'
 
 const sha256 = (text: string) => createHash('sha256').update(text, 'utf8').digest('hex')
@@ -20,48 +25,41 @@ function lineGold(expected: ExpectedCase) {
     ...expected.facts.noteTargets.map((n) => ({ path: n.path, start: n.startLine, end: n.endLine })),
   ]
 }
-interface RunOptions {
+interface RunOptions extends ObligationInputOptions {
   ctx: LabContext
-  manifestFile: string
-  approvalFile: string | undefined
-  harness: string
   checkout: (suite: Pick<Suite, 'suite' | 'repo'>) => Promise<string>
   outDir: string
 }
 /** One fresh app per job. OPS serializes the three normal hosted jobs; this runner never restarts or installs a runtime. */
 export async function runObligationBenchmark(options: RunOptions) {
-  const { ctx, manifestFile, approvalFile, harness, checkout } = options
-  const manifest = readObligationManifest(manifestFile)
-  if (!approvalFile) throw new Error('Merged app/collector and explicit hash-bound pre-arm approval required; no collection')
-  const approvalText = readFileSync(approvalFile, 'utf8')
-  const approval = JSON.parse(approvalText) as ObligationApproval
-  const fingerprint = obligationCollectorFingerprint(harness)
-  assertObligationAdmission(approval, fingerprint, process.env)
-  const instance = Number(process.env.BENCH_OBLIGATIONS_INSTANCE)
-  if (![1, 2, 3].includes(instance)) throw new Error('BENCH_OBLIGATIONS_INSTANCE must select one fresh serial hosted instance 1,2,3')
+  const { ctx, harness, checkout } = options
+  const { manifest, approvalText, approval, planText, plan, fingerprint } = readObligationInputs(options, process.env)
+  const instance = readObligationInstance(process.env)
   await verifyObligationSource(ctx, approval)
+  const admission = await admitObligationInstance(ctx, approval, plan, instance, process.env)
   const outDir = join(options.outDir, `675-${approval.sourceCommit.slice(0, 12)}-${fingerprint.slice(0, 12)}`)
   const resultPath = join(outDir, `instance-${instance}.json`)
   const prearmPath = join(outDir, `instance-${instance}-prearm.json`)
-  if (existsSync(resultPath) || existsSync(prearmPath)) throw new Error('Existing instance evidence must not be overwritten or silently replayed')
+  if ([resultPath, prearmPath, join(outDir, `instance-${instance}-failure.json`), join(outDir, `instance-${instance}-cleanup.json`)].some(existsSync)) throw new Error('Existing instance evidence must not be overwritten or silently replayed')
   mkdirSync(outDir, { recursive: true })
   const owned: OwnedObligationResources = { connections: [] }
   let root: string | undefined
   const episodes: Awaited<ReturnType<typeof runObligationEpisode>>[] = []
   let prearmSha256: string | null = null
-  let failure: string | null = null
-  let result!: ObligationInstanceResult & { version: number; prearmSha256: string; order: readonly string[]; finishedAt: string }
-  let connectionsRevoked = false
+  let failure: { error: unknown } | null = null
+  let result: CompletedObligationInstance | undefined
   try {
     root = await checkout({ suite: ctx.uniq(`675-nonholdout-${instance}`), repo: manifest.corpus.repo })
-    const fixture = await prepareObligationFixture(ctx, manifest, root, instance, owned)
+    const fixture = await prepareObligationFixture(ctx, manifest, root, instance, owned, admission)
     const order = instance === 2 ? ['control', 'compound'] as const : ['compound', 'control'] as const
-    const publicCases: PublicCase[] = manifest.cases.map(({ id, family, question, inputTarget }) => ({ id, family, question, inputTarget }))
+    const publicCases = publicObligationCases(manifest)
     const receipt = {
-      version: 1, cohort: '675-author-exposed-NON-HOLDOUT', manifestSha256: OBLIGATION_MANIFEST_SHA256,
+      version: 2, cohort: '675-author-exposed-NON-HOLDOUT', manifestSha256: OBLIGATION_MANIFEST_SHA256,
       manifestApproval: OBLIGATION_MANIFEST_APPROVAL, approval, approvalFileSha256: sha256(approvalText),
+      planFileSha256: sha256(planText), planFileUtf8: planText,
       instance, instanceIdentity: fixture.instanceIdentity, appCommit: approval.sourceCommit, collectorFingerprint: fingerprint, harness,
       corpusCommit: manifest.corpus.repo.commit, provenanceSourceHashes: manifest.corpus.provenanceSourceHashes,
+      admission, annotationSources: fixture.annotationSources,
       order, limits: OBLIGATION_CAPS, scope: fixture.scope, snapshot: fixture.snapshot,
       ownerId: fixture.ownerId, connectionIds: fixture.connectionIds, createReplies: fixture.createReplies,
       extraction: fixture.extraction, expected: fixture.expected, publicCases,
@@ -69,9 +67,11 @@ export async function runObligationBenchmark(options: RunOptions) {
       settled: fixture.settled, frozenBeforeArmsUTC: new Date().toISOString(),
       boundary: 'Private setup receipt never supplied to policy; only public case/scope/schema and clipped charged observations are policy inputs. No provider/native/cache/hardware comparison.',
     }
+    await revalidateObligationIdentity(ctx, admission)
     prearmSha256 = sha256(canonicalJson(receipt))
     writeNew(prearmPath, { sha256: prearmSha256, receipt })
     for (const arm of order) {
+      await revalidateObligationIdentity(ctx, admission)
       if (canonicalJson(await obligationSnapshot(ctx, fixture.scope.repositoryId, fixture.scope.vaultId)) !== canonicalJson(fixture.snapshot)) throw new Error('Controlled immutable snapshot drifted before arm; no retry or gold reduction')
       for (const task of publicCases) {
         const expected = fixture.expected.find((row) => row.id === task.id)!
@@ -81,53 +81,53 @@ export async function runObligationBenchmark(options: RunOptions) {
         ctx.log(`${task.id}/${arm} full=${result.obligations.complete} calls=${result.costs.calls} R=${result.costs.R} C=${result.costs.C}`)
       }
       if (canonicalJson(await obligationSnapshot(ctx, fixture.scope.repositoryId, fixture.scope.vaultId)) !== canonicalJson(fixture.snapshot)) throw new Error('Controlled immutable snapshot drifted during arm; retain all partial results')
+      await revalidateObligationIdentity(ctx, admission)
     }
     result = {
-      version: 1, instance, instanceIdentity: fixture.instanceIdentity, appCommit: approval.sourceCommit,
+      version: 2, instance, instanceIdentity: fixture.instanceIdentity, appCommit: approval.sourceCommit,
       manifestSha256: OBLIGATION_MANIFEST_SHA256, collectorFingerprint: fingerprint, corpusCommit: manifest.corpus.repo.commit,
       episodes, prearmSha256, order, finishedAt: new Date().toISOString(),
     }
   } catch (error) {
-    failure = String(error)
-    writeNew(join(outDir, `instance-${instance}-failure.json`), { instance, prearmSha256, error: failure, episodes, at: new Date().toISOString() })
-    throw error
-  } finally {
-    try {
-      await cleanupObligationConnections(owned)
-      connectionsRevoked = true
-    } finally {
-      if (root) rmSync(root, { recursive: true, force: true })
-      writeNew(join(outDir, `instance-${instance}-cleanup.json`), {
-        instance, failed: failure !== null || !connectionsRevoked, ownedHostCheckoutRemoved: root !== undefined,
-        ownedConnectionIds: owned.connections, connectionsRevoked,
-        controlledDataRetained: owned.localDirectory ? `Only the owned public controlled fixture, for immutable proof inspection until the existing isolated lab teardown; localDirectory=${owned.localDirectory}` : null,
-        servicesStartedByCollector: [], at: new Date().toISOString(),
-      })
-    }
+    failure = { error }
   }
-  writeNew(resultPath, result)
-  return result
+  return finalizeObligationInstance({ instance, outDir, owned, root, prearmSha256, episodes, result, failure })
 }
 
 /** Aggregation is file-only and cannot bootstrap, acquire a corpus, inspect holdouts, or change a runtime. */
-export function aggregateObligationFiles(manifestFile: string, files: readonly string[], harness: string, outDir: string) {
+export async function aggregateObligationFiles(manifestFile: string, files: readonly string[], harness: string, outDir: string) {
   const manifest = readObligationManifest(manifestFile)
   const fingerprint = obligationCollectorFingerprint(harness)
   if (files.length !== 3 || new Set(files).size !== 3) throw new Error('Exactly three distinct retained instance artifacts are required')
-  const instances = files.map((file) => {
-    const result = JSON.parse(readFileSync(file, 'utf8')) as ObligationInstanceResult & { prearmSha256: string }
-    if (![1, 2, 3].includes(result.instance) || result.manifestSha256 !== OBLIGATION_MANIFEST_SHA256 || result.collectorFingerprint !== fingerprint || result.corpusCommit !== manifest.corpus.repo.commit) throw new Error('Instance does not bind the frozen manifest/current collector/public corpus')
-    const envelope = JSON.parse(readFileSync(join(dirname(file), `instance-${result.instance}-prearm.json`), 'utf8')) as { sha256: string; receipt: { instanceIdentity: string; instance: number; appCommit: string; collectorFingerprint: string; expected: ExpectedCase[] } }
-    if (sha256(canonicalJson(envelope.receipt)) !== envelope.sha256 || result.prearmSha256 !== envelope.sha256 || envelope.receipt.instance !== result.instance || envelope.receipt.instanceIdentity !== result.instanceIdentity || envelope.receipt.appCommit !== result.appCommit || envelope.receipt.collectorFingerprint !== fingerprint) throw new Error('Instance pre-arm receipt hash/identity/source mismatch')
-    for (const episode of result.episodes) {
-      const expected = envelope.receipt.expected.find((row) => row.id === episode.caseId)
-      if (!expected) throw new Error('Episode is outside the frozen cases')
-      const score = evaluateEvidence(expected, episode.facts, episode.obligations.error)
-      if (episode.obligations.complete && !score.complete) throw new Error('Claimed complete episode does not contain the full source-qualified static obligations')
+  const instances: ObligationInstanceResult[] = []
+  const receipts: ObligationPrearmReceipt[] = []
+  for (const file of files) {
+    const result = JSON.parse(readFileSync(file, 'utf8')) as CompletedObligationInstance & { cleanupSha256: string }
+    if (result.version !== 2 || ![1, 2, 3].includes(result.instance) || result.manifestSha256 !== OBLIGATION_MANIFEST_SHA256 || result.collectorFingerprint !== fingerprint || result.corpusCommit !== manifest.corpus.repo.commit) throw new Error('Instance does not bind the frozen manifest/current collector/public corpus')
+    if (existsSync(join(dirname(file), `instance-${result.instance}-failure.json`))) throw new Error('An instance with a retained primary/cleanup/persistence failure cannot be accepted')
+    const envelope = JSON.parse(readFileSync(join(dirname(file), `instance-${result.instance}-prearm.json`), 'utf8')) as { sha256: string; receipt: ObligationPrearmReceipt }
+    const receipt = envelope.receipt
+    if (sha256(canonicalJson(receipt)) !== envelope.sha256 || result.prearmSha256 !== envelope.sha256 || receipt.instance !== result.instance || receipt.instanceIdentity !== result.instanceIdentity || receipt.appCommit !== result.appCommit || receipt.collectorFingerprint !== fingerprint || receipt.corpusCommit !== result.corpusCommit || canonicalJson(result.order) !== canonicalJson(receipt.order)) throw new Error('Instance pre-arm receipt hash/identity/source/order mismatch')
+    validateObligationPrearm(receipt, fingerprint, harness)
+    const context = reconstructObligationContext(manifest, receipt)
+    const cleanup = JSON.parse(readFileSync(join(dirname(file), `instance-${result.instance}-cleanup.json`), 'utf8')) as {
+      sha256: string
+      receipt: { instance: number; failed: boolean; primaryError: string | null; ownedConnectionIds: string[]; connectionsRevoked: boolean; ownedHostCheckoutRemoved: boolean; cleanupErrors: string[]; attempts: Array<{ id: string; method: string; path: string; revoked: boolean; status: number | null; error: string | null }> }
     }
-    return result
-  })
-  const accepted = acceptObligationInstances(instances, manifest.cases.map((task) => task.id))
+    if (sha256(canonicalJson(cleanup.receipt)) !== cleanup.sha256 || result.cleanupSha256 !== cleanup.sha256 || cleanup.receipt.instance !== result.instance || cleanup.receipt.failed || cleanup.receipt.primaryError !== null || !cleanup.receipt.connectionsRevoked || cleanup.receipt.ownedHostCheckoutRemoved !== true || cleanup.receipt.cleanupErrors.length !== 0 || canonicalJson(cleanup.receipt.ownedConnectionIds) !== canonicalJson(receipt.connectionIds) || cleanup.receipt.attempts.length !== 2 || cleanup.receipt.attempts.some((attempt, index) => attempt.id !== receipt.connectionIds[index] || attempt.method !== 'POST' || attempt.path !== `/api/mcp-connections/${encodeURIComponent(attempt.id)}/revoke` || !attempt.revoked || attempt.status !== 200 || attempt.error !== null)) throw new Error('Successful exhaustive owned-resource cleanup proof required')
+    const expectedOrder = receipt.order.flatMap((arm) => context.publicCases.map((task) => [task.id, arm]))
+    if (canonicalJson(result.episodes.map((episode) => [episode.caseId, episode.arm])) !== canonicalJson(expectedOrder)) throw new Error('Retained cases/arm execution order differs from the frozen procedure')
+    const episodes = []
+    for (const episode of result.episodes) {
+      const task = context.publicCases.find((row) => row.id === episode.caseId)!
+      const expected = context.expected.find((row) => row.id === episode.caseId)!
+      episodes.push(await replayObligationEpisode(task, context.scope, context.schemas[episode.arm], expected, lineGold(expected), episode))
+    }
+    instances.push({ ...result, episodes })
+    receipts.push(receipt)
+  }
+  validateObligationCohort(receipts)
+  const accepted = compareObligationInstances(instances, manifest.cases.map((task) => task.id))
   mkdirSync(outDir, { recursive: true })
   writeNew(join(outDir, '675-obligations-aggregate.json'), { manifestSha256: OBLIGATION_MANIFEST_SHA256, collectorFingerprint: fingerprint, inputs: files, ...accepted })
   return accepted

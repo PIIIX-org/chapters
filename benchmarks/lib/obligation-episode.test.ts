@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from 'node:test'
-import { ObligationCost } from './obligation-accounting.ts'
-import { acceptObligationInstances, runObligationEpisode, type ObligationEpisodeResult, type ObligationInstanceResult } from './obligation-episode.ts'
+import { canonicalJson, ObligationCost } from './obligation-accounting.ts'
+import { compareObligationInstances, replayObligationEpisode, runObligationEpisode, type ObligationEpisodeResult, type ObligationInstanceResult } from './obligation-episode.ts'
+import { observedToolReply, type ObligationRpcRecord } from './obligation-transport.ts'
 import type { ExpectedCase, PublicCase, SchemaPrefix } from './obligation-types.ts'
 
 const task: PublicCase = { id: 's', family: 'symbol', question: 'explain f', inputTarget: { query: 'f' } }
@@ -98,7 +99,7 @@ function instances(): ObligationInstanceResult[] {
 test('all nine complete matched episodes must strictly improve aggregate calls, R and C; individual increases remain visible', () => {
   const input = instances()
   input[0]!.episodes[0] = row('s', 'compound', 4)
-  const result = acceptObligationInstances(input, caseIds)
+  const result = compareObligationInstances(input, caseIds)
   assert.equal(result.accepted, true)
   assert.equal(result.episodesPerArm, 9)
   assert.equal(result.paired.length, 9)
@@ -115,7 +116,7 @@ test('one incomplete, uncited, incorrect, or errored case cannot become a partia
     (r: ObligationEpisodeResult) => { r.obligations.error = 'failed' },
   ]) {
     const input = instances(); change(input[2]!.episodes[4]!)
-    const result = acceptObligationInstances(input, caseIds)
+    const result = compareObligationInstances(input, caseIds)
     assert.equal(result.allComplete, false)
     assert.equal(result.accepted, false)
     assert.equal(result.paired.length, 9)
@@ -125,18 +126,104 @@ test('one incomplete, uncited, incorrect, or errored case cannot become a partia
 test('ties are not strict improvement and missing/duplicate/stale instances or altered Q/S fail closed', () => {
   const tied = instances()
   for (const instance of tied) for (const caseId of caseIds) instance.episodes[instance.episodes.findIndex((e) => e.caseId === caseId && e.arm === 'compound')] = row(caseId, 'compound', 3)
-  assert.equal(acceptObligationInstances(tied, caseIds).accepted, false)
-  assert.throws(() => acceptObligationInstances(instances().slice(0, 2), caseIds), /Three/)
+  assert.equal(compareObligationInstances(tied, caseIds).accepted, false)
+  assert.throws(() => compareObligationInstances(instances().slice(0, 2), caseIds), /Three/)
   const reused = instances(); reused[2]!.instanceIdentity = reused[1]!.instanceIdentity
-  assert.throws(() => acceptObligationInstances(reused, caseIds), /distinct/)
+  assert.throws(() => compareObligationInstances(reused, caseIds), /distinct/)
   const omitted = instances(); omitted[0]!.episodes.pop()
-  assert.throws(() => acceptObligationInstances(omitted, caseIds), /every case/)
+  assert.throws(() => compareObligationInstances(omitted, caseIds), /every case/)
   const duplicated = instances(); duplicated[0]!.episodes[1] = duplicated[0]!.episodes[0]!
-  assert.throws(() => acceptObligationInstances(duplicated, caseIds), /Missing or duplicate/)
+  assert.throws(() => compareObligationInstances(duplicated, caseIds), /Missing or duplicate/)
   const sourceDrift = instances(); sourceDrift[1]!.appCommit = 'e'.repeat(40)
-  assert.throws(() => acceptObligationInstances(sourceDrift, caseIds), /appCommit/)
+  assert.throws(() => compareObligationInstances(sourceDrift, caseIds), /appCommit/)
   const changed = instances(); changed[0]!.episodes[1]!.prefixes.schema += '!'
-  assert.throws(() => acceptObligationInstances(changed, caseIds), /accounting|Q\/S/)
+  assert.throws(() => compareObligationInstances(changed, caseIds), /accounting|Q\/S/)
   const cost = instances(); cost[0]!.episodes[0]!.costs.C--
-  assert.throws(() => acceptObligationInstances(cost, caseIds), /accounting/)
+  assert.throws(() => compareObligationInstances(cost, caseIds), /accounting/)
+})
+
+test('offline replay derives facts and all completion costs from the actual charged wire and public procedure', async () => {
+  const result = await runObligationEpisode(task, scope, prefix, 'compound', expected, [], {
+    async callObserved(request) {
+      const text = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: visible }] } })
+      const rpc: ObligationRpcRecord = { method: 'tools/call', params: { name: request.name, arguments: request.arguments }, response: { status: 200, text, ms: 1, retries429: 0, body: JSON.parse(text) } }
+      return observedToolReply(rpc)
+    },
+  })
+  assert.equal(result.obligations.complete, true)
+  assert.equal(canonicalJson(await replayObligationEpisode(task, scope, prefix, expected, [], result)), canonicalJson(result))
+  for (const alter of [
+    (row: ObligationEpisodeResult) => { row.trace = []; row.costs.calls = row.costs.R = row.costs.A = 0; row.costs.C = row.costs.Q + row.costs.S; row.obligations.callsToComplete = 0; row.obligations.responsesToCompleteOfficial = 0; row.obligations.combinedToComplete = row.costs.C },
+    (row: ObligationEpisodeResult) => { row.trace[0]!.request.arguments.query = 'another-symbol' },
+    (row: ObligationEpisodeResult) => { row.trace[0]!.visible = '{}' },
+    (row: ObligationEpisodeResult) => { row.trace[0]!.clipped = true },
+    (row: ObligationEpisodeResult) => { row.trace[0]!.unsupported = true },
+    (row: ObligationEpisodeResult) => { (row.trace[0]!.rpc as ObligationRpcRecord).response.body!.result!.content![0]!.text = '{}' },
+    (row: ObligationEpisodeResult) => { Reflect.deleteProperty((row.trace[0]!.rpc as ObligationRpcRecord).response, 'retries429') },
+    (row: ObligationEpisodeResult) => { row.obligations.combinedToComplete = 0 },
+    (row: ObligationEpisodeResult) => { row.prefixes.question = row.prefixes.question.replace('explain f', 'explain g'); row.prefixes.questionSha256 = digest(row.prefixes.question) },
+    (row: ObligationEpisodeResult) => { row.prefixes.schema = row.prefixes.schema.replace('actual instructions', 'forged instructions'); row.prefixes.schemaSha256 = digest(row.prefixes.schema) },
+    (row: ObligationEpisodeResult) => { row.facts.definitions = [] },
+  ]) {
+    const edited = structuredClone(result)
+    alter(edited)
+    await assert.rejects(() => replayObligationEpisode(task, scope, prefix, expected, [], edited), /Retained/)
+  }
+  for (const retries of [1, -1, 0.5, '0', null, undefined]) {
+    const edited = structuredClone(result)
+    Reflect.set((edited.trace[0]!.rpc as ObligationRpcRecord).response, 'retries429', retries)
+    await assert.rejects(() => replayObligationEpisode(task, scope, prefix, expected, [], edited), /Retained/)
+  }
+})
+
+test('raw structured facts cannot repair an edited error, unsupported or clipped observation during replay', async () => {
+  for (const variant of ['error', 'unsupported', 'clipped'] as const) {
+    const result = await runObligationEpisode(task, scope, prefix, 'compound', expected, [], {
+      async callObserved(request) {
+        const text = variant === 'clipped' ? `${visible}${'x'.repeat(100_001)}` : visible
+        const wire = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { ...(variant === 'error' ? { isError: true } : {}), content: variant === 'unsupported' ? [{ type: 'image', text }] : [{ type: 'text', text }], structuredContent: JSON.parse(visible) } })
+        const rpc: ObligationRpcRecord = { method: 'tools/call', params: { name: request.name, arguments: request.arguments }, response: { status: 200, text: wire, ms: 1, retries429: 0, body: JSON.parse(wire) } }
+        return observedToolReply(rpc)
+      },
+    })
+    assert.equal(result.obligations.complete, false)
+    assert.equal(result.costs.calls, 1)
+    assert.equal((await replayObligationEpisode(task, scope, prefix, expected, [], result)).obligations.complete, false)
+    const forged = structuredClone(result)
+    forged.facts = structuredClone(expected.facts)
+    forged.obligations.complete = true
+    forged.obligations.error = null
+    forged.obligations.missed = forged.obligations.uncited = forged.obligations.incorrectExtras = 0
+    forged.obligations.responsesToCompleteOfficial = forged.costs.R
+    forged.obligations.combinedToComplete = forged.costs.C
+    forged.obligations.callsToComplete = forged.costs.calls
+    await assert.rejects(() => replayObligationEpisode(task, scope, prefix, expected, [], forged), /Retained/)
+  }
+})
+
+test('full-body version checks retain real first/all-gold credit and reject a visible wrong commit in replay', async () => {
+  const content = 'function f() {\n}\n'
+  const fullSource = { ...source, sha256: digest(content) }
+  const exactExpected: ExpectedCase = { ...expected, facts: { ...expected.facts, definitions: [{ ...expected.facts.definitions[0]!, source: fullSource }] } }
+  const partialSource = { repositoryId: source.repositoryId, path: source.path, tree: source.tree }
+  for (const version of [{ tree: scope.indexedTree }, { commit: scope.indexedTree }, { commit: 'different-indexed-revision' }]) {
+    const requests: string[] = []
+    const result = await runObligationEpisode(task, scope, prefix, 'control', exactExpected, [{ path: 'src/a.ts', start: 1, end: 2 }], {
+      async callObserved(request) {
+        requests.push(request.name)
+        const response = request.name === 'read_file'
+          ? { path: 'src/a.ts', hash: fullSource.sha256.slice(0, 16), ...version, content, symbols: [], truncated: false }
+          : { symbol: { name: 'f', kind: 'function', at: 'src/a.ts#L1-L2', source: partialSource }, results: [], hits: [], truncated: false }
+        const text = JSON.stringify({ jsonrpc: '2.0', id: 1, result: { content: [{ type: 'text', text: JSON.stringify(response) }] } })
+        return observedToolReply({ method: 'tools/call', params: { name: request.name, arguments: request.arguments }, response: { status: 200, text, ms: 0, retries429: 0, body: JSON.parse(text) } })
+      },
+    })
+    const valid = version.commit !== 'different-indexed-revision'
+    assert.equal(result.obligations.complete, valid)
+    assert.deepEqual(requests, ['find_symbols', 'find_symbols', 'grep', 'read_file'])
+    assert.equal(result.legacy.callsToGold, valid ? 4 : null)
+    assert.equal(result.legacy.tokensToGold, valid ? result.costs.R : null)
+    assert.equal(result.legacy.tokensToAllGold, valid ? result.costs.R : null)
+    assert.equal(canonicalJson(await replayObligationEpisode(task, scope, prefix, exactExpected, [{ path: 'src/a.ts', start: 1, end: 2 }], result)), canonicalJson(result))
+  }
 })

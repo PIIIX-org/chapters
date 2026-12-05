@@ -4,7 +4,7 @@ import { canonicalJson } from './obligation-accounting.ts'
 import type { CitationEvidence, Closure, CodeIdentity, Declaration, EvidenceScore, EvidenceState, ExpectedCase, FullCodeIdentity, FullNoteIdentity, JsonValue, NoteIdentity, Observation, ObservedCodeFile, ObservedFacts, ObservedNote, PublicCase, QuestionScope, ReferenceEvidence, ResponseView } from './obligation-types.ts'
 
 type Obj = { [key: string]: JsonValue }
-type Chain = { cursor: string | null; request: string; revision: string; version: string; chunks: string[]; started: boolean; done: boolean }
+type Chain = { cursor: string | null; request: string; revision: string; version: string; chunks: string[]; started: boolean; done: boolean; line: number; lineStart: boolean }
 type Internal = { files: Map<string, Chain>; notes: Map<string, Chain>; targetSpan: [number, number] | null; cursors: Set<string> }
 const internal = new WeakMap<EvidenceState, Internal>()
 const obj = (v: unknown): Obj | null => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Obj : null
@@ -47,8 +47,8 @@ function closure(e: Obj, section: string): Closure {
   const shown = obj(t.shown)?.[section]; const total = obj(t.total)?.[section]; const dropped = obj(t.dropped)?.[section]
   if (typeof shown !== 'number' || typeof total !== 'number' || typeof dropped !== 'number') return 'unknown'
   if (dropped !== 0 || shown !== total) return 'incomplete'
-  // A full-looking section in an incomplete compound response can conceal a source cap.
-  return e.refs === 'explain' && t.level === 'full' ? 'unknown' : 'complete'
+  const sourceLimited = ['definitionOverflow', 'unavailableDefinitions', 'callOverflow', 'testOverflow', 'siteBudget', 'unavailableSites', 'citationOverflow', 'unavailableCitations', 'unlocatedCitations', 'citationBudget', 'unavailableAliases'].some((flag) => !!e[flag])
+  return e.refs === 'explain' && t.level === 'full' && !sourceLimited ? 'unknown' : 'complete'
 }
 function codeSource(state: EvidenceState, v: unknown, path?: string): CodeIdentity | undefined {
   const x = obj(v); if (!x || typeof x.repositoryId !== 'string' || typeof x.path !== 'string' || x.repositoryId !== state.scope.repositoryId || (path && x.path !== path)) return undefined
@@ -131,13 +131,13 @@ function appendPage(state: EvidenceState, map: Map<string, Chain>, path: string,
   }
   if (!incoming) {
     if (!allowStart || chunk === undefined) return null
-    chain = { cursor: null, request: requestKey(o), revision, version, chunks: [], started: true, done: false }; map.set(path, chain)
+    chain = { cursor: null, request: requestKey(o), revision, version, chunks: [], started: true, done: false, line: 1, lineStart: true }; map.set(path, chain)
   } else if (!chain) {
     // An outline cursor can reach the first body page; the visible page must start at line 1.
     const lines = e.lines
     const previous = state.responses[state.responses.length - 2]?.envelope
     if (!allowStart || o.request.name !== 'read_file' || o.request.arguments.outline !== true || !Array.isArray(previous?.outline) || previous?.content !== undefined || chunk === undefined || (Array.isArray(lines) && lines[0] !== 1)) return null
-    chain = { cursor: null, request: requestKey(o), revision, version, chunks: [], started: true, done: false }; map.set(path, chain)
+    chain = { cursor: null, request: requestKey(o), revision, version, chunks: [], started: true, done: false, line: 1, lineStart: true }; map.set(path, chain)
   } else if (chain.done) return chain
   if (chain.request !== requestKey(o) || chain.revision !== revision || chain.version !== version || (incoming && chain.cursor !== null && incoming !== chain.cursor)) { state.fatal = 'incoherent page chain'; return null }
   if (chunk === undefined) { state.fatal = 'missing page content'; return null }
@@ -149,6 +149,14 @@ function installLines(f: ObservedCodeFile, text: string): void {
   if (text === '') return
   const lines = text.split('\n'); if (text.endsWith('\n')) lines.pop()
   lines.forEach((line, i) => f.lines.set(i + 1, line.endsWith('\r') ? line.slice(0, -1) : line))
+}
+function creditBodyPage(chain: Chain, path: string, text: string, view: ResponseView): void {
+  const start = chain.line
+  for (let i = 0; i < text.length; i++) if (text[i] === '\n') chain.line++
+  const endsLine = text.endsWith('\n')
+  const end = chain.line - 1 + (chain.done && !endsLine && (text.length > 0 || !chain.lineStart) ? 1 : 0)
+  if (start <= end) view.visibleRanges.push({ path, start, end })
+  chain.lineStart = text.length ? endsLine : chain.lineStart
 }
 export function createEvidenceState(task: PublicCase, scope: QuestionScope): EvidenceState {
   const state: EvidenceState = { task, scope, declarations: new Map(), references: new Map(), citations: new Map(), notes: new Map(), files: new Map(), noteCandidates: new Set(), responses: [], fatal: null }
@@ -184,7 +192,7 @@ export function observeEvidence(state: EvidenceState, observation: Observation):
         if (!section) continue
         if (Array.isArray(e[section])) for (const r of e[section] as JsonValue[]) addReference(state, r, role, bound, view)
         let c = closure(e, section)
-        if (e[`${role === 'callers' ? 'call' : 'test'}Overflow`] || e.siteBudget || e.unavailableSites) c = 'incomplete'
+        if (e[`${role === 'callers' ? 'call' : 'test'}Overflow`] || e.siteBudget || e.unavailableSites || e.definitionOverflow || e.unavailableDefinitions) c = 'incomplete'
         view.closure[role] = c
       }
       if (isCompound && state.task.family === 'range') view.closure.definitions = e.definitionOverflow || e.unavailableDefinitions ? 'incomplete' : closure(e, 'definitions')
@@ -205,7 +213,7 @@ export function observeEvidence(state: EvidenceState, observation: Observation):
     const path = str(e.path); if (!path || path !== args.path || args.repositoryId !== state.scope.repositoryId) { state.fatal = 'file path mismatch'; return view }
     const f = file(state, path); const revision = str(e.hash); const version = canonicalJson({ commit: e.commit ?? null, tree: e.tree ?? null })
     if (f.revision && (f.revision !== revision || canonicalJson(f.version) !== version)) { state.fatal = 'incoherent file revision'; return view }
-    if (!revision || !/^[a-f0-9]{16}$/.test(revision) || (e.tree !== undefined && e.tree !== state.scope.indexedTree)) { state.fatal = 'invalid file revision'; return view }
+    if (!revision || !/^[a-f0-9]{16}$/.test(revision) || (e.commit !== undefined && e.commit !== state.scope.indexedTree) || (e.tree !== undefined && e.tree !== state.scope.indexedTree)) { state.fatal = 'invalid file revision'; return view }
     if (f.source?.sha256 && !f.source.sha256.startsWith(revision)) { state.fatal = 'file revision disagrees with source'; return view }
     f.revision = revision; f.version = { commit: e.commit ?? null, tree: e.tree ?? null }
     if (args.outline === true) {
@@ -229,8 +237,9 @@ export function observeEvidence(state: EvidenceState, observation: Observation):
     }
     if (!args.targets && typeof e.content === 'string') {
       f.bodyAttempted = true
+      const priorChunks = args.cursor ? meta.files.get(path)?.chunks.length ?? 0 : 0
       const c = appendPage(state, meta.files, path, observation, e, e.content, revision, version, args.outline !== true || !!args.cursor, 'content')
-      if (c) { f.bodyStarted = c.started; f.bodyChunks = c.chunks; if (c.done) { const content = c.chunks.join(''); const digest = sha(content); if (!digest.startsWith(revision) || (f.source?.sha256 && f.source.sha256 !== digest)) state.fatal = 'file hash mismatch'; else { f.content = content; f.bodyComplete = true; f.source = { repositoryId: state.scope.repositoryId, path, sha256: digest, tree: state.scope.indexedTree }; installLines(f, content) } } }
+      if (c) { f.bodyStarted = c.started; f.bodyChunks = c.chunks; if (c.done) { const content = c.chunks.join(''); const digest = sha(content); if (!digest.startsWith(revision) || (f.source?.sha256 && f.source.sha256 !== digest)) state.fatal = 'file hash mismatch'; else { f.content = content; f.bodyComplete = true; f.source = { repositoryId: state.scope.repositoryId, path, sha256: digest, tree: state.scope.indexedTree }; installLines(f, content) } } if (!state.fatal && c.chunks.length > priorChunks) creditBodyPage(c, path, e.content, view) }
       view.closure.content = c?.done ? 'complete' : 'incomplete'
     } else if (!args.targets && args.outline !== true) { f.bodyAttempted = true; view.closure.content = f.bodyComplete ? 'complete' : 'incomplete' }
   } else if (tool === 'read_note') {

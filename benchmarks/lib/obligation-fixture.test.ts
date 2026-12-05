@@ -4,7 +4,8 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { annotatedColumn, assertObligationAdmission, bindExpectedCases, OBLIGATION_MANIFEST_SHA256, obligationCollectorFingerprint, readObligationManifest, validateStaticSources, type ObligationApproval, type ObligationManifest } from './obligation-fixture.ts'
+import { annotatedColumn, bindExpectedCases, validateStaticSources, type ObligationManifest } from './obligation-fixture.ts'
+import { assertObligationAdmission, OBLIGATION_MANIFEST_SHA256, obligationCollectorFingerprint, readObligationManifest, type ObligationApproval } from './obligation-source.ts'
 
 const digest = (text: string) => createHash('sha256').update(text).digest('hex')
 const fingerprint = 'f'.repeat(64)
@@ -68,15 +69,17 @@ test('source and canonical seed bytes are checked before any extraction or arm',
   } finally { rmSync(directory, { recursive: true, force: true }) }
 })
 
-test('comparison identity is stable but changes with the actual response serializer, renderer, YAML or harness', () => {
+test('comparison identity changes with actual transport, renderer, setup entries, YAML or harness', () => {
   const directory = mkdtempSync(join(tmpdir(), 'obligation-fingerprint-'))
   const previous = process.cwd()
   try {
-    for (const path of ['lab/lib', 'server/src/notes', 'server/node_modules/yaml']) mkdirSync(join(directory, path), { recursive: true })
+    for (const path of ['lab/lib', 'server/src/notes', 'server/src/search', 'server/src/db', 'server/node_modules/yaml']) mkdirSync(join(directory, path), { recursive: true })
     writeFileSync(join(directory, 'server/package.json'), '{"name":"fixture","type":"module"}')
     writeFileSync(join(directory, 'server/node_modules/yaml/package.json'), '{"name":"yaml","version":"1.0.0"}')
     writeFileSync(join(directory, 'lab/lib/mcp.ts'), 'transport A')
     writeFileSync(join(directory, 'server/src/notes/okf.ts'), 'renderer A')
+    const setupSources = ['server/src/notes/store.ts', 'server/src/notes/projector.ts', 'server/src/search/embedding-queue.ts', 'server/src/notes/revision-compaction.ts', 'server/src/db/client.ts']
+    for (const path of setupSources) writeFileSync(join(directory, path), 'setup A')
     process.chdir(directory)
     const initial = obligationCollectorFingerprint('harness A')
     assert.equal(obligationCollectorFingerprint('harness A'), initial)
@@ -87,6 +90,11 @@ test('comparison identity is stable but changes with the actual response seriali
     writeFileSync('server/src/notes/okf.ts', 'renderer B')
     assert.notEqual(obligationCollectorFingerprint('harness A'), initial)
     writeFileSync('server/src/notes/okf.ts', 'renderer A')
+    for (const path of setupSources) {
+      writeFileSync(path, 'setup B')
+      assert.notEqual(obligationCollectorFingerprint('harness A'), initial, path)
+      writeFileSync(path, 'setup A')
+    }
     writeFileSync('server/node_modules/yaml/package.json', '{"name":"yaml","version":"2.0.0"}')
     assert.notEqual(obligationCollectorFingerprint('harness A'), initial)
   } finally { process.chdir(previous); rmSync(directory, { recursive: true, force: true }) }

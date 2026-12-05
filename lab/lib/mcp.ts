@@ -103,7 +103,7 @@ export function stringField(json: unknown, key: string): string | undefined {
   return typeof value === 'string' ? value : undefined
 }
 
-function parseRpcBody(text: string): RpcBody | undefined {
+export function parseRpcBody(text: string): RpcBody | undefined {
   // JSON response mode; fall back to an SSE frame in case the server streams.
   const direct = parseJson(text)
   const value =

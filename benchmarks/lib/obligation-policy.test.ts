@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createEvidenceState } from './obligation-evidence.ts'
+import { createEvidenceState, observeEvidence } from './obligation-evidence.ts'
 import { nextObligationAction, observableEvidenceClosed } from './obligation-policy.ts'
 import type { Closure, CoverageRole, Declaration, EvidenceState, PublicCase, ResponseView, ToolRequest } from './obligation-types.ts'
 
@@ -72,6 +72,29 @@ test('a repeated cursor is terminal rather than a retry or invented seek', () =>
   const decision = nextObligationAction(s, 'control', counter, false)
   assert.equal(decision.kind, 'stop')
   assert.ok(decision.kind === 'stop' && decision.reason.includes('cursor'))
+})
+
+test('range caller cap on final compound page falls back only for callers', () => {
+  const s = state('range'); const path = 'src/a.ts'
+  const source = { repositoryId: 'r', path, sha256: 'a'.repeat(64), tree: null }
+  const request: ToolRequest = { name: 'find_symbols', arguments: { repositoryId: 'r', query: cases.range.inputTarget.query, refs: 'explain', budget_tokens: 2000 } }
+  const definitions = [{ name: 'f', at: `${path}#L1-L2`, source }, { name: 'g', at: `${path}#L4-L6`, source }]
+  const counts = { definitions: 2, callers: 5, tests: 2, cites: 2 }
+  const record = (r: ToolRequest, payload: unknown) => observeEvidence(s, { request: r, visible: JSON.stringify(payload), clipped: false, ok: true, ms: 0 })
+  const head = { refs: 'explain', range: { source }, definitions, callers: [], tests: [], cites: [], callOverflow: true }
+  record(request, { ...head, truncated: { shown: { definitions: 2, callers: 3, tests: 2, cites: 2 }, total: counts, dropped: { definitions: 0, callers: 2, tests: 0, cites: 0 }, level: 'full', cursor: 'next', narrow: [] } })
+  const continuation = nextObligationAction(s, 'compound', counter, false)
+  assert.deepEqual(continuation, { kind: 'call', request: { ...request, arguments: { ...request.arguments, cursor: 'next' } } })
+  if (continuation.kind !== 'call') return
+  const final = record(continuation.request, { ...head, truncated: { shown: counts, total: counts, dropped: { definitions: 0, callers: 0, tests: 0, cites: 0 }, level: 'full', cursor: null, narrow: [] } })
+  assert.deepEqual(final.closure, { definitions: 'complete', callers: 'incomplete', tests: 'complete', cites: 'complete' })
+  for (const query of ['f', 'g']) {
+    const action = nextObligationAction(s, 'compound', counter, false)
+    assert.deepEqual(action, { kind: 'call', request: { name: 'find_symbols', arguments: { repositoryId: 'r', query, path, refs: 'callers', limit: 50, budget_tokens: 2000 } } })
+    if (action.kind !== 'call') return
+    record(action.request, { results: [], truncated: false })
+  }
+  assert.equal(nextObligationAction(s, 'compound', counter, false).kind, 'stop')
 })
 
 test('a control range uses complete outline membership and every declaration in public order', () => {

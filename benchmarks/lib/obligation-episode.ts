@@ -1,9 +1,11 @@
 import { createHash } from 'node:crypto'
+import { parseRpcBody } from '../../lab/lib/mcp.ts'
 import type { LineRange } from './metrics.ts'
 import { Episode } from './policies.ts'
 import { canonicalJson, ObligationCost } from './obligation-accounting.ts'
 import { completeEvidence, createEvidenceState, evaluateEvidence, observeEvidence } from './obligation-evidence.ts'
 import { nextObligationAction, OBLIGATION_CAPS, observableEvidenceClosed, type ObligationArm } from './obligation-policy.ts'
+import { observedToolReply, type ObligationRpcRecord } from './obligation-transport.ts'
 import type { ExpectedCase, PublicCase, QuestionContext, QuestionScope, SchemaPrefix, ToolRequest } from './obligation-types.ts'
 
 export interface ObligationEpisodeTools {
@@ -56,6 +58,29 @@ export async function runObligationEpisode(
 }
 
 export type ObligationEpisodeResult = Awaited<ReturnType<typeof runObligationEpisode>>
+
+/** Re-run the same public procedure using only the retained wire text, clipping, reducer and ledger. */
+export async function replayObligationEpisode(
+  task: PublicCase, scope: QuestionScope, prefix: SchemaPrefix, expected: ExpectedCase,
+  lineGold: readonly LineRange[], retained: ObligationEpisodeResult,
+) {
+  let at = 0
+  const reconstructed = await runObligationEpisode(task, scope, prefix, retained.arm, expected, lineGold, {
+    async callObserved(request) {
+      const entry = retained.trace[at++]
+      if (!entry) throw new Error('Retained trace ended before the fixed public procedure stopped')
+      const rpc = entry.rpc as ObligationRpcRecord | null
+      if (canonicalJson(entry.request) !== canonicalJson(request) || !rpc || rpc.method !== 'tools/call' ||
+        canonicalJson(rpc.params) !== canonicalJson({ name: request.name, arguments: request.arguments }) ||
+        !rpc.response || typeof rpc.response.status !== 'number' || typeof rpc.response.text !== 'string' ||
+        !Number.isFinite(rpc.response.ms) || rpc.response.retries429 !== 0) throw new Error('Retained request/wire record differs from the fixed public procedure')
+      if (rpc.response.status === 200 && canonicalJson(rpc.response.body ?? null) !== canonicalJson(parseRpcBody(rpc.response.text) ?? null)) throw new Error('Retained parsed RPC body differs from its actual wire text')
+      return observedToolReply(rpc)
+    },
+  })
+  if (at !== retained.trace.length || canonicalJson(reconstructed) !== canonicalJson(retained)) throw new Error('Retained facts, completion, Q/S, costs or observations differ from charged visible trace replay')
+  return reconstructed
+}
 export interface ObligationInstanceResult {
   instance: number
   instanceIdentity: string
@@ -66,8 +91,8 @@ export interface ObligationInstanceResult {
   episodes: ObligationEpisodeResult[]
 }
 
-/** No partial/error case is allowed to become an efficiency win or disappear from the denominator. */
-export function acceptObligationInstances(instances: readonly ObligationInstanceResult[], caseIds: readonly string[]) {
+/** Numeric/source pairing of reconstructed episodes; file admission and replay precede comparison. */
+export function compareObligationInstances(instances: readonly ObligationInstanceResult[], caseIds: readonly string[]) {
   if (instances.length !== 3 || new Set(instances.map((row) => row.instance)).size !== 3 ||
     ![1, 2, 3].every((id) => instances.some((row) => row.instance === id)) ||
     new Set(instances.map((row) => row.instanceIdentity)).size !== 3) throw new Error('Three distinct fresh matched instances are required')

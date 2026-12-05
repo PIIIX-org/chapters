@@ -42,8 +42,10 @@ test('only the clipped visible response is parsed', () => {
 test('exact complete file bytes include empty, EOF, no LF, CRLF, BOM and Unicode', () => {
   for (const text of ['', 'line\n', 'line', 'a\r\nb\r\n', '\ufeffx\n', 'λ🙂\n']) {
     const state = createEvidenceState(symbol, scope)
-    body(state, text)
+    const view = body(state, text)
     const file = state.files.get('src/a.ts')!
+    const count = text === '' ? 0 : text.split('\n').length - (text.endsWith('\n') ? 1 : 0)
+    assert.deepEqual(view.visibleRanges, count ? [{ path: 'src/a.ts', start: 1, end: count }] : [])
     assert.equal(file.bodyComplete, true, JSON.stringify(text))
     assert.equal(file.content, text)
     assert.equal(file.source?.sha256, digest(text))
@@ -55,8 +57,10 @@ test('opaque cursor pages reconstruct split surrogates before UTF-8 hashing', ()
   const args = { repositoryId: scope.repositoryId, path: 'src/a.ts', outline: false }
   const first = observe(state, 'read_file', args, { path: args.path, hash: rev, tree: scope.indexedTree, content: 'a\ud83d', lines: [1, 1], truncated: trunc('content', 0, 2, 'opaque+/first') })
   assert.equal(first.cursor, 'opaque+/first')
+  assert.deepEqual(first.visibleRanges, [])
   assert.equal(state.files.get(args.path)?.bodyComplete, false)
-  observe(state, 'read_file', { ...args, cursor: first.cursor! }, { path: args.path, hash: rev, tree: scope.indexedTree, content: '\ude42b\nnext', lines: [1, 2], truncated: trunc('content', 2, 2, null) })
+  const last = observe(state, 'read_file', { ...args, cursor: first.cursor! }, { path: args.path, hash: rev, tree: scope.indexedTree, content: '\ude42b\nnext', lines: [1, 2], truncated: trunc('content', 2, 2, null) })
+  assert.deepEqual(last.visibleRanges, [{ path: args.path, start: 1, end: 2 }])
   assert.equal(state.files.get(args.path)?.content, text)
   assert.equal(state.files.get(args.path)?.source?.sha256, digest(text))
 })
@@ -68,6 +72,22 @@ test('suffix counts are lines, not characters; later section cursor does not los
   assert.equal(state.files.get(args.path)?.source?.sha256, digest(text))
   observe(state, 'read_file', { ...args, cursor: 'symbols-next' }, { path: args.path, hash: rev, tree: scope.indexedTree, symbols: [], truncated: false })
   assert.equal(state.files.get(args.path)?.bodyComplete, true)
+})
+
+test('visible commit-only and tree-only bodies must match the bound indexed revision', () => {
+  const text = 'function f() {}\n', path = 'src/a.ts'
+  const args = { repositoryId: scope.repositoryId, path, outline: false }
+  for (const field of ['commit', 'tree']) {
+    const state = createEvidenceState(symbol, scope)
+    observe(state, 'read_file', args, { path, hash: digest(text).slice(0, 16), [field]: scope.indexedTree, content: text, truncated: false })
+    assert.equal(state.files.get(path)?.bodyComplete, true, field)
+    assert.equal(state.files.get(path)?.source?.tree, scope.indexedTree)
+    const stale = createEvidenceState(symbol, scope)
+    const view = observe(stale, 'read_file', args, { path, hash: digest(text).slice(0, 16), [field]: 'different-indexed-revision', content: text, truncated: false })
+    assert.equal(stale.fatal, 'invalid file revision', field)
+    assert.notEqual(stale.files.get(path)?.bodyComplete, true)
+    assert.deepEqual(view.visibleRanges, [])
+  }
 })
 
 test('changed revision, unreturned cursor and repeated cursors cannot form a body', () => {
@@ -104,7 +124,8 @@ test('clipped 2 MiB-shaped file is never credited as an empty or complete file',
 
 test('outline spans do not display source lines and include only overlapping targets', () => {
   const state = createEvidenceState(range, scope); const text = 'a\nb\n'; const path = 'src/a.ts'
-  observe(state, 'read_file', { repositoryId: scope.repositoryId, path, outline: true }, { path, hash: digest(text).slice(0, 16), tree: scope.indexedTree, outline: [{ symbol: 'f', kind: 'function', lines: [1, 2], tokens: 3 }, { symbol: 'outside', kind: 'function', lines: [20, 30], tokens: 3 }], truncated: { shown: { outline: 2, content: 0 }, total: { outline: 2, content: 2 }, dropped: { outline: 0, content: 2 }, level: 'locations', cursor: 'body-cursor', narrow: [] } })
+  const view = observe(state, 'read_file', { repositoryId: scope.repositoryId, path, outline: true }, { path, hash: digest(text).slice(0, 16), tree: scope.indexedTree, outline: [{ symbol: 'f', kind: 'function', lines: [1, 2], tokens: 3 }, { symbol: 'outside', kind: 'function', lines: [20, 30], tokens: 3 }], truncated: { shown: { outline: 2, content: 0 }, total: { outline: 2, content: 2 }, dropped: { outline: 0, content: 2 }, level: 'locations', cursor: 'body-cursor', narrow: [] } })
+  assert.deepEqual(view.visibleRanges, [])
   assert.equal(state.declarations.size, 1)
   assert.equal(state.files.get(path)?.outlineComplete, true)
   assert.equal(state.files.get(path)?.lines.size, 0)
@@ -119,12 +140,20 @@ test('outline continuation may reuse a proved full body and checks the actual cu
   assert.equal(state.files.get(path)?.source?.sha256, digest(text))
 })
 
-test('unknown and capped roles are not closed merely because a page has rows', () => {
-  const state = createEvidenceState(symbol, scope)
-  const view = observe(state, 'find_symbols', { repositoryId: scope.repositoryId, query: 'f', refs: 'explain' }, { refs: 'explain', symbol: { name: 'f', kind: 'function', at: 'src/a.ts#L1-L2' }, callers: [], tests: [], cites: [], callOverflow: true, truncated: { shown: { callers: 0, tests: 0, cites: 0 }, total: { callers: 0, tests: 0, cites: 0 }, dropped: { callers: 0, tests: 0, cites: 0 }, level: 'full', cursor: null, narrow: [] } })
-  assert.equal(view.closure.callers, 'incomplete')
-  assert.notEqual(view.closure.tests, 'complete')
-  assert.notEqual(view.closure.cites, 'complete')
+test('known caller cap leaves unrelated complete roles closed, unlike unexplained full incompleteness', () => {
+  for (const capped of [true, false]) {
+    const state = createEvidenceState(symbol, scope)
+    const view = observe(state, 'find_symbols', { repositoryId: scope.repositoryId, query: 'f', refs: 'explain' }, { refs: 'explain', symbol: { name: 'f', kind: 'function', at: 'src/a.ts#L1-L2' }, callers: [], tests: [], cites: [], ...(capped ? { callOverflow: true } : {}), truncated: { shown: { callers: 0, tests: 0, cites: 0 }, total: { callers: 0, tests: 0, cites: 0 }, dropped: { callers: 0, tests: 0, cites: 0 }, level: 'full', cursor: null, narrow: [] } })
+    assert.equal(view.closure.callers, capped ? 'incomplete' : 'unknown')
+    assert.equal(view.closure.tests, capped ? 'complete' : 'unknown')
+    assert.equal(view.closure.cites, capped ? 'complete' : 'unknown')
+  }
+})
+
+test('unavailable range definitions leave their callers and tests incomplete', () => {
+  const state = createEvidenceState(range, scope)
+  const view = observe(state, 'find_symbols', { repositoryId: scope.repositoryId, query: range.inputTarget.query, refs: 'explain' }, { refs: 'explain', definitions: [], callers: [], tests: [], cites: [], unavailableDefinitions: 1, truncated: { shown: { definitions: 0, callers: 0, tests: 0, cites: 0 }, total: { definitions: 0, callers: 0, tests: 0, cites: 0 }, dropped: { definitions: 0, callers: 0, tests: 0, cites: 0 }, level: 'full', cursor: null, narrow: [] } })
+  assert.deepEqual(view.closure, { definitions: 'incomplete', callers: 'incomplete', tests: 'incomplete', cites: 'complete' })
 })
 
 test('source-qualified references infer unique callee and real columns from visible lines', () => {
@@ -248,6 +277,28 @@ test('ranged pages only credit whole source lines across opaque continuations', 
   observe(state, 'read_file', { ...args, cursor: 'ranged-next' }, { path, hash: rev, tree: scope.indexedTree, total_lines: 3, targets: [{ lines: [2, 3], text: 'ond\nthird\n' }], truncated: false })
   assert.equal(state.files.get(path)?.lines.has(2), false)
   assert.equal(state.files.get(path)?.lines.get(3), 'third')
+})
+
+test('full body pages credit lines when ordered visible chunks complete them, including CRLF and EOF', () => {
+  const state = createEvidenceState(symbol, scope); const path = 'src/a.ts'
+  const text = 'first\r\nsplit\r\nwhole\nlast'; const rev = digest(text).slice(0, 16)
+  const args = { repositoryId: scope.repositoryId, path, outline: false }
+  const page = (content: string, cursor: string | undefined, next: string | null) => observe(state, 'read_file', { ...args, ...(cursor ? { cursor } : {}) }, { path, hash: rev, tree: scope.indexedTree, content, truncated: next ? trunc('content', 0, 4, next) : false })
+  assert.deepEqual(page('first\r\nspl', undefined, 'one').visibleRanges, [{ path, start: 1, end: 1 }])
+  assert.deepEqual(page('it\r', 'one', 'two').visibleRanges, [])
+  assert.deepEqual(page('\nwhole\nlast', 'two', null).visibleRanges, [{ path, start: 2, end: 4 }])
+  assert.deepEqual([...state.files.get(path)!.lines], [[1, 'first'], [2, 'split'], [3, 'whole'], [4, 'last']])
+  assert.equal(state.files.get(path)?.source?.sha256, digest(text))
+})
+
+test('an empty final page credits a previously visible unterminated line at EOF', () => {
+  const state = createEvidenceState(symbol, scope); const path = 'src/a.ts'; const text = 'last'
+  const args = { repositoryId: scope.repositoryId, path, outline: false }
+  const head = { path, hash: digest(text).slice(0, 16), tree: scope.indexedTree }
+  const first = observe(state, 'read_file', args, { ...head, content: text, truncated: trunc('content', 0, 1, 'end') })
+  assert.deepEqual(first.visibleRanges, [])
+  const last = observe(state, 'read_file', { ...args, cursor: 'end' }, { ...head, content: '', truncated: false })
+  assert.deepEqual(last.visibleRanges, [{ path, start: 1, end: 1 }])
 })
 
 test('identical opaque cursor strings are independent across caller and test request chains', () => {

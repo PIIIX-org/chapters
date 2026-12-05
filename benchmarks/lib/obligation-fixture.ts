@@ -1,20 +1,18 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import type { LabContext } from '../../lab/lib/context.ts'
-import type { RestSession } from '../../lab/lib/rest.ts'
 import { copyIntoLocalRepo, settleRepo } from '../../lab/lib/fixlab.ts'
-import { lit, poll } from '../../lab/lib/portability.ts'
+import { lit } from '../../lab/lib/portability.ts'
 import { serializeNote } from '../../server/src/notes/okf.ts'
 import { canonicalJson } from './obligation-accounting.ts'
-import { ObligationClient } from './obligation-transport.ts'
+import { ObligationClient, type ObligationRpcRecord } from './obligation-transport.ts'
+import { revalidateObligationIdentity, type HostedObligationAdmission } from './obligation-admission.ts'
+import { verifyObligationCheckout, type ObligationApproval } from './obligation-source.ts'
+import { seedObligationNotes, type ObligationNoteSeed, type OwnedObligationResources } from './obligation-note-fixture.ts'
 import type { DefinitionFact, ExpectedCase, FullNoteIdentity, PublicCase, QuestionScope, ReferenceFact, SchemaPrefix } from './obligation-types.ts'
 
-export const OBLIGATION_MANIFEST_SHA256 = '353b44b5741d6de79398e0e69adf8c22a699cc4c1625da965563180f1ecb3836'
-export const OBLIGATION_MANIFEST_APPROVAL = 'https://github.com/PIIIX-org/chapters/issues/675#issuecomment-7365018866'
 const digest = (bytes: string | Uint8Array) => createHash('sha256').update(bytes).digest('hex')
-interface Seed { key: string; path: string; frontmatter: { type: 'docs' }; body: string; canonicalUtf8: string; canonicalSha256: string; canonicalLines: number; seq: string; format: 'okf-render-v1' }
 interface StaticDefinition { name: string; kind: string; path: string; startLine: number; endLine: number }
 interface StaticReference { callee: string; path: string; line: number; kind: 'call' | 'test'; sourceSha256: string }
 interface StaticCase extends PublicCase {
@@ -24,36 +22,8 @@ interface StaticCase extends PublicCase {
     inboundNotes?: Array<{ seedNote: string; targetSeed: string; storedBodyLine: number; canonicalLine: number }> }
 }
 export interface ObligationManifest {
-  corpus: { repo: { url: string; commit: string; name: string }; notes: Seed[]; provenanceSourceHashes: Record<string, string> }
+  corpus: { repo: { url: string; commit: string; name: string }; notes: ObligationNoteSeed[]; provenanceSourceHashes: Record<string, string> }
   cases: StaticCase[]
-}
-export interface ObligationApproval {
-  manifestSha256: string
-  sourceCommit: string
-  collectorFingerprint: string
-  appPR: number
-  appMerge: string
-  collectorPR: number
-  collectorMerge: string
-  approvalURL: string
-}
-export function readObligationManifest(path: string): ObligationManifest {
-  const bytes = readFileSync(path)
-  if (digest(bytes) !== OBLIGATION_MANIFEST_SHA256) throw new Error('Manifest bytes differ from the independently frozen V3 manifest')
-  return JSON.parse(bytes.toString('utf8')) as ObligationManifest
-}
-export function obligationCollectorFingerprint(harness: string) {
-  const require = createRequire(join(process.cwd(), 'server/package.json'))
-  const yaml = JSON.parse(readFileSync(require.resolve('yaml/package.json'), 'utf8')) as { version: string }
-  return digest(canonicalJson({ harness, mcpTransportSourceSha256: digest(readFileSync('lab/lib/mcp.ts')), okfRenderSourceSha256: digest(readFileSync('server/src/notes/okf.ts')), yamlVersion: yaml.version }))
-}
-export function assertObligationAdmission(approval: ObligationApproval, fingerprint: string, environment: NodeJS.ProcessEnv) {
-  if (environment.GITHUB_ACTIONS !== 'true' || environment.RUNNER_ENVIRONMENT !== 'github-hosted' || environment.GITHUB_REPOSITORY !== 'PIIIX-org/chapters') throw new Error('Collection requires the existing official isolated github-hosted lab; never native/production')
-  if (approval.manifestSha256 !== OBLIGATION_MANIFEST_SHA256 || approval.collectorFingerprint !== fingerprint) throw new Error('Approval does not bind the exact frozen manifest and collector fingerprint')
-  for (const value of [approval.sourceCommit, approval.appMerge, approval.collectorMerge]) if (!/^[a-f0-9]{40}$/.test(value)) throw new Error('Approval requires exact immutable source/merge commits')
-  for (const value of [approval.appPR, approval.collectorPR]) if (!Number.isSafeInteger(value) || value <= 0) throw new Error('Approval requires the actual app and collector pull requests')
-  if (approval.appPR === approval.collectorPR || !/^https:\/\/github\.com\/PIIIX-org\/chapters\/(?:issues|pull)\/\d+#(?:issuecomment|pullrequestreview)-\d+$/.test(approval.approvalURL)) throw new Error('Separate merged app/collector PRs and an explicit approval permalink are required')
-  if (environment.GITHUB_SHA !== approval.sourceCommit) throw new Error('Hosted event source differs from the approved source commit')
 }
 async function checkedGit(ctx: LabContext, args: string[]) {
   const result = await ctx.docker.exec(['git', ...args])
@@ -61,30 +31,28 @@ async function checkedGit(ctx: LabContext, args: string[]) {
   return result.stdout.trim()
 }
 export async function verifyObligationSource(ctx: LabContext, approval: ObligationApproval) {
-  if (await checkedGit(ctx, ['rev-parse', 'HEAD']) !== approval.sourceCommit) throw new Error('Actual collector checkout differs from the approved source')
-  for (const [number, merge] of [[approval.appPR, approval.appMerge], [approval.collectorPR, approval.collectorMerge]] as const) {
-    const response = await fetch(`https://api.github.com/repos/PIIIX-org/chapters/pulls/${number}`, { headers: { Accept: 'application/vnd.github+json' }, signal: AbortSignal.timeout(15_000) })
-    if (!response.ok) throw new Error(`Merged-source public metadata unavailable: PR${number} HTTP${response.status}`)
-    const pr = await response.json() as { merged: boolean; merge_commit_sha: string | null; base: { repo: { full_name: string } } }
-    if (!pr.merged || pr.merge_commit_sha !== merge || pr.base.repo.full_name !== 'PIIIX-org/chapters') throw new Error(`PR${number} is not the approved actual merged source`)
-    await checkedGit(ctx, ['merge-base', '--is-ancestor', merge, approval.sourceCommit])
-  }
+  await verifyObligationCheckout(approval, (args) => checkedGit(ctx, args))
   const health = await fetch(`${ctx.baseUrl}/health`, { signal: AbortSignal.timeout(5_000) })
   if (!health.ok || (await health.json() as { version: string }).version !== approval.sourceCommit) throw new Error('Actual isolated app source differs from the approved collector/event source')
 }
 
-export function validateStaticSources(manifest: ObligationManifest, root: string) {
+export function validateStaticSourceContents(manifest: ObligationManifest, contents: Readonly<Record<string, string | Uint8Array>>) {
+  const paths = Object.keys(manifest.corpus.provenanceSourceHashes)
+  if (Object.keys(contents).length !== paths.length || Object.keys(contents).some((path) => !paths.includes(path))) throw new Error('Frozen provenance source set differs')
   const sources = new Map<string, string>()
-  for (const [path, sha256] of Object.entries(manifest.corpus.provenanceSourceHashes)) {
-    const bytes = readFileSync(join(root, path))
-    if (digest(bytes) !== sha256) throw new Error(`Frozen provenance source mismatch: ${path}`)
-    sources.set(path, bytes.toString('utf8'))
+  for (const path of paths) {
+    const bytes = contents[path]
+    if ((typeof bytes !== 'string' && !(bytes instanceof Uint8Array)) || digest(bytes) !== manifest.corpus.provenanceSourceHashes[path]) throw new Error(`Frozen provenance source mismatch: ${path}`)
+    sources.set(path, typeof bytes === 'string' ? bytes : Buffer.from(bytes).toString('utf8'))
   }
   for (const seed of manifest.corpus.notes) {
     const canonical = serializeNote({ frontmatter: seed.frontmatter, body: seed.body })
     if (canonical !== seed.canonicalUtf8 || digest(canonical) !== seed.canonicalSha256 || canonical.split('\n').length - Number(canonical.endsWith('\n')) !== seed.canonicalLines) throw new Error(`Frozen canonical seed mismatch: ${seed.key}`)
   }
   return sources
+}
+export function validateStaticSources(manifest: ObligationManifest, root: string) {
+  return validateStaticSourceContents(manifest, Object.fromEntries(Object.keys(manifest.corpus.provenanceSourceHashes).map((path) => [path, readFileSync(join(root, path))])))
 }
 /** Columns are derived from the preregistered immutable source line, never from API/index results. */
 export function annotatedColumn(reference: StaticReference, sources: ReadonlyMap<string, string>) {
@@ -122,10 +90,6 @@ export function bindExpectedCases(manifest: ObligationManifest, scope: QuestionS
   })
 }
 interface NoteRow { id: string; path: string; seq: string; frontmatter: { type: 'docs' }; body: string }
-export interface OwnedObligationResources { session?: RestSession; connections: string[]; localDirectory?: string }
-export async function cleanupObligationConnections(owned: OwnedObligationResources) {
-  if (owned.session) for (const id of owned.connections) await owned.session.must('DELETE', `/api/mcp-connections/${id}`)
-}
 async function noteRows(ctx: LabContext, vaultId: string) {
   return ctx.docker.psqlRows<NoteRow>(`select id::text,path,seq::text,frontmatter,body from notes where vault_id=${lit(vaultId)} and deleted_at is null order by path`)
 }
@@ -134,18 +98,6 @@ export async function obligationSnapshot(ctx: LabContext, repositoryId: string, 
   if (!repository || repository.status === 'syncing' || repository.status === 'error' || repository.lastSyncError || !repository.tree) throw new Error('Controlled repository has no settled error-free indexed tree')
   const notes = await noteRows(ctx, vaultId)
   return { repositoryId, vaultId, repository, notes: notes.map((n) => ({ id: n.id, path: n.path, seq: n.seq, canonicalSha256: digest(serializeNote({ frontmatter: n.frontmatter, body: n.body })) })) }
-}
-async function settleNoteFixture(ctx: LabContext, vaultId: string, expectedCount: number) {
-  const ready = await poll(async () => {
-    const [row] = await ctx.docker.psqlRows<{ ready: boolean }>(`select count(*)=${expectedCount} and bool_and(
-      exists(select 1 from blocks b where b.owner_type='note' and b.owner_id=n.id and b.owner_version=n.seq::text and b.embedding is not null)
-      and exists(select 1 from jobs j where j.kind='embed_note' and j.payload->>'noteId'=n.id::text and j.payload->>'seq'=n.seq::text and j.done_at is not null and j.last_error is null)
-      and not exists(select 1 from jobs j join notes related on related.vault_id=n.vault_id
-        and ((j.kind='embed_note' and j.payload->>'noteId'=related.id::text) or (j.kind='semantic_edges' and j.payload->>'nodeType'='note' and j.payload->>'nodeId'=related.id::text))
-        where j.done_at is null or j.last_error is not null)) as ready from notes n where n.vault_id=${lit(vaultId)} and n.deleted_at is null`)
-    return row?.ready ? true : undefined
-  }, 300_000, 1_000)
-  if (!ready) throw new Error('Controlled current note blocks and vault-related jobs did not settle')
 }
 function sameMembers(expected: unknown[], actual: unknown[], label: string) {
   const sorted = (rows: unknown[]) => rows.map(canonicalJson).sort()
@@ -168,7 +120,8 @@ async function verifyExtraction(ctx: LabContext, manifest: ObligationManifest, e
   return { actualDefinitions, actualReferences, actualLinks, indexed }
 }
 
-export async function prepareObligationFixture(ctx: LabContext, manifest: ObligationManifest, root: string, instance: number, owned: OwnedObligationResources) {
+export async function prepareObligationFixture(ctx: LabContext, manifest: ObligationManifest, root: string, instance: number, owned: OwnedObligationResources, admission: HostedObligationAdmission) {
+  await revalidateObligationIdentity(ctx, admission)
   const sources = validateStaticSources(manifest, root)
   const owner = await ctx.signupUser(`${ctx.uniq(`675-nh-${instance}`)}@example.test`, ctx.uniq('Bench675!'))
   owned.session = owner.session
@@ -179,13 +132,7 @@ export async function prepareObligationFixture(ctx: LabContext, manifest: Obliga
   const settled = await settleRepo(ctx, repository.id, `675instance${instance}`, { stallMs: 300_000, timeoutMs: 120 * 60_000, pollMs: 5_000 })
   if (settled.outcome !== 'complete') throw new Error(`Controlled repository indexing ${settled.outcome}; no collection`)
   const vault = await owner.session.must<{ id: string }>('POST', '/api/vaults', { name: `675-nonholdout-${instance}` })
-  const createReplies = []
-  for (const seed of manifest.corpus.notes) {
-    const created = await owner.session.must<{ id: string; path: string; rev: number }>('POST', `/api/vaults/${vault.id}/notes`, { path: seed.path, frontmatter: seed.frontmatter, body: seed.body })
-    if (created.path !== seed.path || String(created.rev) !== seed.seq) throw new Error('Created controlled seed differs from the frozen revision')
-    createReplies.push({ key: seed.key, ...created })
-  }
-  await settleNoteFixture(ctx, vault.id, manifest.corpus.notes.length)
+  const createReplies = await seedObligationNotes(ctx, vault.id, owner.id, manifest.corpus.notes)
   const snapshot = await obligationSnapshot(ctx, repository.id, vault.id)
   const scope: QuestionScope = { repositoryId: repository.id, repositoryName: manifest.corpus.repo.name, vaultId: vault.id, indexedTree: snapshot.repository.commit ?? snapshot.repository.tree }
   const notes = new Map<string, FullNoteIdentity>()
@@ -200,7 +147,7 @@ export async function prepareObligationFixture(ctx: LabContext, manifest: Obliga
   const extraction = await verifyExtraction(ctx, manifest, expected, repository.id, vault.id)
   const clients = {} as Record<'compound' | 'control', ObligationClient>
   const prefixes = {} as Record<'compound' | 'control', SchemaPrefix>
-  const bootstrap = {} as Record<'compound' | 'control', unknown>
+  const bootstrap = {} as Record<'compound' | 'control', ObligationRpcRecord[]>
   for (const arm of ['compound', 'control'] as const) {
     const connection = await owner.session.must<{ id: string; token: string }>('POST', '/api/mcp-connections', { name: `675-${arm}`, scope: 'account', profile: 'reader', access: 'read' })
     owned.connections.push(connection.id)
@@ -210,9 +157,5 @@ export async function prepareObligationFixture(ctx: LabContext, manifest: Obliga
     bootstrap[arm] = [...client.rpcTrace]
   }
   if (canonicalJson(prefixes.compound) !== canonicalJson(prefixes.control)) throw new Error('Actual matched tool definitions/instructions differ; no collection')
-  const app = await ctx.docker.compose('ps', '-q', 'app')
-  if (!app.stdout.trim()) throw new Error('Actual isolated app container identity unavailable')
-  const identity = await ctx.docker.exec(['docker', 'inspect', '--format', '{{.Id}}', app.stdout.trim()])
-  if (identity.code !== 0 || !/^[a-f0-9]{64}$/.test(identity.stdout.trim())) throw new Error('Fresh actual app container identity unavailable')
-  return { instanceIdentity: identity.stdout.trim(), ownerId: owner.id, scope, snapshot, settled, createReplies, extraction, expected, clients, prefixes, bootstrap, connectionIds: [...owned.connections] }
+  return { instanceIdentity: admission.container.id, ownerId: owner.id, scope, snapshot, settled, createReplies, extraction, expected, clients, prefixes, bootstrap, connectionIds: [...owned.connections], annotationSources: Object.fromEntries(sources) }
 }
