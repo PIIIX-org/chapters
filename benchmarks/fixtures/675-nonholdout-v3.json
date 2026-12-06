@@ -1,0 +1,467 @@
+{
+  "status": "PROPOSED_V3_METADATA_NOT_FROZEN_NOT_EXECUTABLE_NO_COLLECTION",
+  "purpose": "Independent pre-measurement full-obligation structural compound API cohort; not locked holdout, native quality trial, before/after six-suite replacement or measured result",
+  "corpus": {
+    "repo": {
+      "url": "https://github.com/PIIIX-org/chapters",
+      "commit": "088c7f2fa84546a31ae0da0ba8def8658c23175c",
+      "name": "compound-protocol-src",
+      "publicReachabilityGate": "normal reviewed publication must make this exact immutable ancestor available before corpus acquisition/collection; no early source publication authorized"
+    },
+    "notes": [
+      {
+        "key": "legacy",
+        "path": "docs/legacy-line-grammar",
+        "frontmatter": {
+          "type": "docs"
+        },
+        "body": "Plain path:digits retains legacy semantics, including zero and lines beyond EOF.\n\n[[repo:compound-protocol-src/server/src/mcp/explain-target.ts]]\n",
+        "canonicalUtf8": "---\ntype: docs\n---\nPlain path:digits retains legacy semantics, including zero and lines beyond EOF.\n\n[[repo:compound-protocol-src/server/src/mcp/explain-target.ts]]\n",
+        "canonicalSha256": "4b31407520ee3339a033a15369ab0ae3f0e8ba9831c7426d1944134f84906b1e",
+        "canonicalLines": 6,
+        "seq": "1",
+        "format": "okf-render-v1",
+        "immutableIdBinding": "actual create-note result for seed legacy in pre-arm setup receipt; never supplied to policy unless observed through a charged public tool"
+      },
+      {
+        "key": "ranges",
+        "path": "docs/range-grammar",
+        "frontmatter": {
+          "type": "docs"
+        },
+        "body": "Range membership includes every overlapping nested/overloaded definition:\n50 computed definitions feed one inbound caller/test union before global\n6/4 computed and 5/3 displayed caps. Five definitions display.\n\n[[docs/legacy-line-grammar]]\n[[repo:compound-protocol-src/server/src/mcp/explain-target.ts#L11-L38]]\n",
+        "canonicalUtf8": "---\ntype: docs\n---\nRange membership includes every overlapping nested/overloaded definition:\n50 computed definitions feed one inbound caller/test union before global\n6/4 computed and 5/3 displayed caps. Five definitions display.\n\n[[docs/legacy-line-grammar]]\n[[repo:compound-protocol-src/server/src/mcp/explain-target.ts#L11-L38]]\n",
+        "canonicalSha256": "dae9341ad50084160218c5acf2979ec521299fe51646e275d03479c79a1666f3",
+        "canonicalLines": 9,
+        "seq": "1",
+        "format": "okf-render-v1",
+        "immutableIdBinding": "actual create-note result for seed ranges in pre-arm setup receipt; never supplied to policy unless observed through a charged public tool"
+      }
+    ],
+    "noteProvenance": [
+      {
+        "seedNote": "legacy",
+        "sourcePath": "server/src/mcp/explain-target.ts",
+        "sourceLine": 11,
+        "transform": "copy exact public doc-comment text without comment delimiters; append declared controlled code wikilink"
+      },
+      {
+        "seedNote": "ranges",
+        "sourcePath": "docs/agents/backend-reference.md",
+        "sourceLines": [
+          2936,
+          2938
+        ],
+        "transform": "copy three public lines stripping four Markdown indentation spaces; append declared controlled wikilinks"
+      }
+    ],
+    "provenanceSourceHashes": {
+      "server/src/mcp/explain-target.ts": "1e0c76db8b2c949ea784d832585f0157e4e80aa6a104bc4175c6d26840cf85ef",
+      "server/src/mcp/explain.ts": "02fff0ce40d4d7a18f988fd53857767931c6fe31603ddde2fe1048e02e00f5ee",
+      "server/test/mcp-explain-targets.test.ts": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30",
+      "docs/agents/backend-reference.md": "db09d289f0721525657d8094539f0b29e41c364f138b40579a6a4f6dd7f870b5"
+    },
+    "prohibited": "No production Elara/Chapters vault notes, operational STATE/acceptance notes, credentials, User-edited checkout or copied private corpus",
+    "exposure": "Author-exposed development NON-HOLDOUT; questions and complete gold deliberately preregistered before any measurement; no quality generalization"
+  },
+  "setup": {
+    "where": "existing official isolated lab/hosted benchmark context ONLY after exact manifest/policy approval and merged runner support; no production/default deployment or native/provider execution",
+    "resources": "one owned controlled repository plus one controlled vault containing exactly the two declared seed notes; same read-capable reader-account profile and effective resources in both arms; two fresh independent connections",
+    "snapshots": "single settled immutable corpus/index/note state shared by arms, no edits between arms; record actual app source, corpus commit, indexed tree, relevant content hashes, seed IDs/seq/canonical hashes, tool-definition/instruction schema, limits and collector source fingerprints in a signed/hash-bound pre-arm setup receipt",
+    "sourceIdentityBinding": "Gold memberships come ONLY from these static source annotations; the receipt binds generated runtime IDs/tree to those natural keys before either arm. Missing/mismatched expected extraction or seed content fails setup, never removes gold. Neither ID mapping nor file hashes are policy inputs.",
+    "commonQuestionContext": "Both receive identical serialized question+scope prefix with repository name/id, vault id and declared indexed-tree snapshot identifier. Scope/tree are supplied inputs, NOT answer paths, call sites, note IDs or file/note hashes. This prefix is charged once per episode only in the separately named combined estimate; existing official response estimate is unchanged. Range/note target path comes from its own question; symbol case gets only its name.",
+    "seedOrder": [
+      "connect exact public source snapshot and settle extraction",
+      "create legacy seed exactly",
+      "create ranges seed exactly",
+      "settle all note projections/embedding/index work",
+      "bind immutable receipt and freeze before arms"
+    ],
+    "freshness": "Relative edit-time labels may be recorded but are NOT semantic correctness or benchmark gold; timestamps are not fabricated or manipulated",
+    "order": "three fresh serial matched instances; instance1 compound/control,instance2 control/compound,instance3 compound/control; report all per-instance results, no pooling/cache-latency or hardware inference"
+  },
+  "cases": [
+    {
+      "id": "675-NH-S1",
+      "family": "symbol",
+      "question": "At the declared repository/index snapshot, explain explainCodeTarget: identify its indexed declaration, every direct inbound call and direct test association, and every controlled note citing its code file. Supply usable located citations and the qualified code/note source-version fields described below.",
+      "inputTarget": {
+        "query": "explainCodeTarget"
+      },
+      "gold": {
+        "definitions": [
+          {
+            "name": "explainCodeTarget",
+            "kind": "function",
+            "path": "server/src/mcp/explain-target.ts",
+            "startLine": 12,
+            "endLine": 33
+          }
+        ],
+        "callers": [
+          {
+            "callee": "explainCodeTarget",
+            "path": "server/src/mcp/explain.ts",
+            "line": 32,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "02fff0ce40d4d7a18f988fd53857767931c6fe31603ddde2fe1048e02e00f5ee"
+          },
+          {
+            "callee": "explainCodeTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 8,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          }
+        ],
+        "tests": [
+          {
+            "callee": "explainCodeTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 8,
+            "kind": "test",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          }
+        ],
+        "codeCitingNotes": [
+          {
+            "seedNote": "legacy",
+            "canonicalLine": 6,
+            "storedBodyLine": 3,
+            "targetCodePath": "server/src/mcp/explain-target.ts"
+          },
+          {
+            "seedNote": "ranges",
+            "canonicalLine": 9,
+            "storedBodyLine": 6,
+            "targetCodePath": "server/src/mcp/explain-target.ts"
+          }
+        ]
+      }
+    },
+    {
+      "id": "675-NH-R1",
+      "family": "range",
+      "question": "At the declared repository/index snapshot, explain server/src/mcp/explain-target.ts#L11-L38: identify every overlapping indexed declaration and the complete distinct union of their direct inbound calls/direct test associations, plus every controlled note citing that code file. Supply usable located citations and qualified source-version fields.",
+      "inputTarget": {
+        "query": "server/src/mcp/explain-target.ts#L11-L38"
+      },
+      "gold": {
+        "definitions": [
+          {
+            "name": "explainCodeTarget",
+            "kind": "function",
+            "path": "server/src/mcp/explain-target.ts",
+            "startLine": 12,
+            "endLine": 33
+          },
+          {
+            "name": "explainNoteTarget",
+            "kind": "function",
+            "path": "server/src/mcp/explain-target.ts",
+            "startLine": 35,
+            "endLine": 38
+          }
+        ],
+        "callers": [
+          {
+            "callee": "explainCodeTarget",
+            "path": "server/src/mcp/explain.ts",
+            "line": 32,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "02fff0ce40d4d7a18f988fd53857767931c6fe31603ddde2fe1048e02e00f5ee"
+          },
+          {
+            "callee": "explainCodeTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 8,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          },
+          {
+            "callee": "explainNoteTarget",
+            "path": "server/src/mcp/explain.ts",
+            "line": 30,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "02fff0ce40d4d7a18f988fd53857767931c6fe31603ddde2fe1048e02e00f5ee"
+          },
+          {
+            "callee": "explainNoteTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 35,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          },
+          {
+            "callee": "explainNoteTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 36,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          },
+          {
+            "callee": "explainNoteTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 38,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          },
+          {
+            "callee": "explainNoteTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 44,
+            "kind": "call",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          }
+        ],
+        "tests": [
+          {
+            "callee": "explainCodeTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 8,
+            "kind": "test",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          },
+          {
+            "callee": "explainNoteTarget",
+            "path": "server/test/mcp-explain-targets.test.ts",
+            "line": 35,
+            "kind": "test",
+            "columnRule": "one-based UTF-8/ASCII column of the sole callee-identifier call token on this immutable source line; setup asserts uniqueness, does not derive membership from index/API",
+            "sourceSha256": "b76204c85c72ca1efe37a0eba1957d01998ea264e11625ece4a4cb3cd359fb30"
+          }
+        ],
+        "codeCitingNotes": [
+          {
+            "seedNote": "legacy",
+            "canonicalLine": 6,
+            "storedBodyLine": 3,
+            "targetCodePath": "server/src/mcp/explain-target.ts"
+          },
+          {
+            "seedNote": "ranges",
+            "canonicalLine": 9,
+            "storedBodyLine": 6,
+            "targetCodePath": "server/src/mcp/explain-target.ts"
+          }
+        ]
+      },
+      "declaredCapRisk": "Static seven callers exceed compound computed6; a compound arm must use legitimate charged continuations/fallback primitives to complete, not treat first page/filter/capped union as full coverage. Two direct test associations, not five: code-edge test augmentation deduplicates per file+callee binding and chooses first call."
+    },
+    {
+      "id": "675-NH-N1",
+      "family": "note",
+      "question": "In the declared controlled vault snapshot, explain docs/legacy-line-grammar: give its qualified immutable source identity and every inbound note reference with its first usable canonical-render location and citing-note source-version identity. This asks structural references, not semantic freshness or note-body interpretation.",
+      "inputTarget": {
+        "query": "docs/legacy-line-grammar",
+        "vault": "declared controlled vault"
+      },
+      "gold": {
+        "targetSeed": "legacy",
+        "targetCanonicalSpan": [
+          1,
+          6
+        ],
+        "inboundNotes": [
+          {
+            "seedNote": "ranges",
+            "targetSeed": "legacy",
+            "storedBodyLine": 5,
+            "canonicalLine": 8
+          }
+        ],
+        "forbiddenCrossScopeExpansion": true
+      }
+    }
+  ],
+  "obligationSemantics": {
+    "codeFields": [
+      "repositoryId from common scope",
+      "relative source path",
+      "one-based located span/occurrence including distinct line+column when needed",
+      "full SHA256 from an actually visible compound source OR UTF8 encoding of a complete exact file string reconstructed from charged visible read_file JSON.content pages; short16 hash is only a consistency guard",
+      "declared indexed-tree identity from common charged snapshot context"
+    ],
+    "noteFields": [
+      "vaultId",
+      "canonical path",
+      "immutable note ID observed through public tools or compound source",
+      "decimal seq from visible revision",
+      "SHA256 of okf-render-v1 canonical full note reconstructed ONLY from visible frontmatter/body or compound source",
+      "format okf-render-v1",
+      "usable canonical-render line span"
+    ],
+    "definitions": "Every annotated overlapping function; no target-name/signature echo counts as inbound evidence",
+    "callsAndTests": "Calls include direct call occurrences in test files. Test associations are separate kind:test once per file+callee binding at first indexed use; no imports/references relabelled as calls/tests. An occurrence with both call and test roles satisfies both only with that explicit role evidence.",
+    "versions": "Every required evidence item must bind to expected immutable snapshot; hashes/IDs never supplied to the policy from gold or hidden receipt. Constant declared scope/tree from the charged question context may qualify an observed relative location.",
+    "hashing": "Deterministic local computation on actually visible primitive fields only. For code: concatenate exact decoded JSON.content strings in actual returned-cursor order, then UTF8 encode/hash the complete string once. Do not trim, normalize Unicode/newlines, join split lines, append/delete an EOF newline, or UTF8-hash each chunk independently (a chunk can split a surrogate pair). For notes, keep the frozen public okf-render-v1 frontmatter/body renderer. Hidden fixture/receipt/file/DB hashes are NEVER policy inputs. All retrieval needed for either hash is charged.",
+    "coverage": "Complete requires every answer obligation AND usable located/source-bound citations; partial name/path mentions, count summaries, unlocated/uncited rows and first gold alone do not complete a case. Track missed,uncited,abstained,error and incorrect extras separately.",
+    "independentAnnotation": "Repository-wide bounded reference search found only the declared source/test references; static code-edge augmentation at code-edges.ts132-140 defines test association dedup. Review all annotations against immutable source bytes, never bless API-produced gold."
+  },
+  "locatorAndPolicyRules": {
+    "frozenProcedureVersion": "675-observable-collector-v3-proposed",
+    "sourceOfNextAction": "ONLY typed question target/family/common scope, already visible parsed responses and public completeness/error flags. Gold evaluator emits STOP_COMPLETE boolean and final scores only, never missing-role names/counts/IDs/paths/next args. Collector semantic requirements are public question roles/fields, not secret gold.",
+    "state": "observations keyed by visible kind/path/span/column/subject binding; source identity map from visible public fields; declaration list; per-definition caller/test closure; per-code-file citing-note closure; pending response cursor queue; tried request keys; read-file budget and call/response budgets. No hidden fixture/receipt/index/DB reads. Body reconstruction tracks per-file first-page revision/version, exact visible content chunks, content EOF, complete decoded text/derived SHA and already satisfied source lines; no byte-offset/cursor decoding or hidden expected-length input.",
+    "ordering": {
+      "pathsNamesIds": "UTF-8 byte order; numeric startLine/endLine/column ascending before names/IDs; declaration key path,startLine,endLine,name; reference key role,path,line,column,callee; notes canonical path then visible ID",
+      "dedup": "Equivalent declarations/occurrences/notes collapse by those visible natural keys, but call and test roles remain distinct. Each file hash, note full read and graph identity listing is reused once across roles. Identical completed request is never repeated; repeated cursor/request is terminal incomplete, not a retry.",
+      "pages": "One outstanding continuation is drained before any new discovery. Keep original name/arguments unchanged and add/replace only the actual returned cursor. FIFO in issue order. End at no cursor; visible noncursor more/cap/unknown is role-not-closed and moves to fixed primitive completion below. Errors or unchanged/repeating cursors end incomplete/error, no blanket retry."
+    },
+    "responseParsing": "Use ONLY Episode.clip full joined text-block string. Parse visible envelope JSON and located text sections/outline/part headers with the existing public serializers. Do NOT use structuredContent/raw un-clipped payload to choose actions or credit facts. Unsupported/unparseable/part-error response is an observed failure, never fallback data from gold. For code hashing, JSON.content MUST be a visible string. A clipped/unparseable response, withheld/reference marker, part error, index pending/failed, unsupported representation or unexplained section incompleteness cannot supply an empty/complete body or hidden fallback. Reconstruct strings before UTF8 encoding so split surrogate pairs remain exact.",
+    "statePriority": [
+      {
+        "priority": 0,
+        "condition": "STOP_COMPLETE true OR reached maxCalls/officialResponseTokenBudget OR terminal observed error; also stop if the next required action would open an eleventh distinct code-file path",
+        "action": "Stop immediately with full/partial/error and every prior cost. The maxFiles=10 distinct-path cap does NOT prematurely stop allowed continuations/reads of an already opened tenth file; every call still obeys maxCalls and official response budget. STOP_COMPLETE cannot prescribe another action."
+      },
+      {
+        "priority": 1,
+        "condition": "A real continuation cursor from last observation remains",
+        "action": "Repeat that same public tool request with its returned cursor; FIFO; no budget increase or gold-selected narrowing."
+      },
+      {
+        "priority": 2,
+        "condition": "Compound arm has not made initial request",
+        "action": "find_symbols {refs:explain,query:questionTarget,repositoryId:scope.repositoryId for symbol/range OR vaultId:scope.vaultId for note,budget_tokens:2000}. Never pass mixed selectors."
+      },
+      {
+        "priority": 3,
+        "condition": "Control symbol has no observed declaration or callers response",
+        "action": "find_symbols {repositoryId:scope.repositoryId,query:questionSymbol,refs:callers,limit:50,budget_tokens:2000}. Head symbol is declaration discovery; no redundant plain search. Ambiguous candidates without unique visible target => terminal incomplete, not gold disambiguation."
+      },
+      {
+        "priority": 4,
+        "condition": "Control range has not observed requested file outline, OR any arm has range-definition overflow/unknown membership from compound",
+        "action": "read_file {repositoryId:scope.repositoryId,path:questionRangePath,outline:true,budget_tokens:2000}. Decode visible outline symbol spans and retain EVERY interval overlapping the question range. No code-body regex or hidden fixture names; visible outline IDs/names/line spans only. Missing/unprovable span => incomplete/error, never assume the annotated two."
+      },
+      {
+        "priority": 5,
+        "condition": "Control note has not resolved its target/neighbors, OR compound note backlink coverage/target identity remains unknown after real pages",
+        "action": "graph {vaultId:scope.vaultId,neighborsOf:questionNotePath,depth:1,edgeTypes:[extracted],budget_tokens:2000}. Use center.id/path and actual backlinks section (not outgoing neighbor edges) to discover inbound source notes/located spans; nodes bind visible note paths to IDs. If graph reports a noncursor cap/unknown or target ambiguity, terminal incomplete for this fixed cohort; no arbitrary graph-vs-grep choice."
+      },
+      {
+        "priority": 6,
+        "condition": "Some observed declaration lacks a uniquely observed end span and no earlier-priority action applies",
+        "action": "For first such file in byte order, exactly one read_file {repositoryId:scope.repositoryId,path:visibleDeclarationPath,outline:true,budget_tokens:2000}; join visible outline by unique name+startLine and intersect range when applicable. Reuse observed spans/metadata for all declarations of that file. A complete outline that cannot resolve the required span ends incomplete; do not repeat it. A short16 revision is NOT full-file SHA and by itself does not cause this priority: missing SHA proceeds to priority9."
+      },
+      {
+        "priority": 7,
+        "condition": "A declared code target needs complete callers or tests by observable closure flags",
+        "action": "First declaration in fixed order, callers before tests: find_symbols {repositoryId:scope.repositoryId,query:visibleDeclarationName,path:visibleDeclarationPath,refs:chosenRole,limit:50,budget_tokens:2000}. Control marks both roles initially open except initial symbol-callers role already returned; compound marks a role open only when its visible overflow/more/unknown/display cap says role coverage incomplete. Without per-definition attribution of a global cap, open that role for every observed declaration. Exhaust pages then close that role; do not query roles already visibly complete."
+      },
+      {
+        "priority": 8,
+        "condition": "Code case has target file whose note citations have not been closed by observed compound output",
+        "action": "For first such code file: grep {vaultId:scope.vaultId,pattern:regexEscape(visibleCodePath),context:0,budget_tokens:2000}. This fixed literal-path search is the code-note discovery method; no alternative graph traversal. Parse located note paths/matches, later validate actual wikilinks from the necessary visible note reads with extractWikilinkLocations and the public code-link resolver. A noncursor more/unknown makes the case incomplete rather than assuming a negative."
+      },
+      {
+        "priority": 9,
+        "condition": "An observed code/declaration/caller/test file lacks full SHA or necessary source-line/column evidence, after reusing already complete visible content and qualified metadata",
+        "action": "Choose first affected observed file in UTF8 byte order. If full SHA is missing, read_file {repositoryId:scope.repositoryId,path:observedPath,outline:false,budget_tokens:2000}, with NO targets/session_id/if_rev. Drain actual opaque cursors at priority1. Accumulate only exact visible parsed JSON.content strings, prove content-section EOF/completeness, and derive full SHA plus needed source lines/columns from that same complete string. If a valid full SHA was already observed but required line/column evidence remains missing, keep the prior fixed ranged request: read_file {repositoryId:scope.repositoryId,path:observedPath,targets:[{lines:decimalLine},...] sorted/deduplicated from observed occurrences,budget_tokens:2000}, chunks of at most20 targets, draining pages. Never obtain a hidden file/receipt hash, repeat a completed body/outline request, increase a budget or use gold to pick a path/role. A full body too large to complete under unchanged caps ends incomplete/no win, not a special-case smaller target or claim based on short hash."
+      },
+      {
+        "priority": 10,
+        "condition": "A required observed note path lacks immutable note ID after current observations",
+        "action": "Exactly one graph {vaultId:scope.vaultId,aggregate:none,budget_tokens:2000} per episode to bind missing paths to actual visible note node IDs. Nodes/paths from actual response only. If ID remains absent, ambiguous or capped without continuation, terminal incomplete; no second discovery API or guessed ID."
+      },
+      {
+        "priority": 11,
+        "condition": "Target note or observed citing note lacks seq/canonical hash/full canonical location validation",
+        "action": "read_note {vaultId:scope.vaultId,path:firstRequiredNotePathInByteOrder,budget_tokens:2000}. No outline; the two controlled notes are small. Drain pages; compute seq from actual rev and canonical SHA ONLY from the returned frontmatter/body with frozen public okf-render-v1 renderer. Compute canonical body offset and usable wikilink locations from actual visible note body. Reuse exact one full read per note; no hidden receipt values or gratuitous rereads."
+      },
+      {
+        "priority": 12,
+        "condition": "No earlier action but STOP_COMPLETE false",
+        "action": "Stop incomplete with missing/uncited/abstained/error accounting. Do not invent a tool call, consult gold for next role, loop a completed request, change budgets or return a fake success."
+      }
+    ],
+    "compoundClosure": "After the first response and all actual pages, a role is closed only when visible emitted rows supply its required facts AND the public role source/display metadata reports no source overflow, omitted/unknown availability, remaining display rows or cursor. Source cap/incomplete opens exactly the affected role; lack of per-role attribution conservatively opens relevant code-reference/citation roles without changing targets. Exact wire-field mapping must be implemented/tested against the frozen public response types before collection, and no extra discretionary action priority may be added without independent manifest revision.",
+    "codeCitationValidation": "After necessary note identity/version reads, parse actual visible wikilinks with extractWikilinkLocations (which strips fragments), resolve code target using the existing frozen public code-link rules and declared repository name/path, keep one source note with its FIRST usable canonical-render location. The parser/resolver is local deterministic computation on visible data, not a hidden source/DB lookup. False-positive path mentions are not citations.",
+    "fixedArgs": "Every policy tools/call has budget_tokens:2000; refs list limit50; graph uses depth1/extracted for note target and aggregate:none only for missing identities; code grep context0/literal escaped observed file path. Omit undefined selectors. No explicit grep filter/extra kind/depth/overlay/everywhere argument. Request serializer records precisely what was sent. The only added fixed request shape is hash-needed read_file {repositoryId,path,outline:false,budget_tokens:2000}; no targets/session_id/if_rev. Ranged reads remain only when full SHA is already visible but required source-line evidence is not.",
+    "collectorBindingGate": "Reviewed official implementation MUST implement these exact observable state transitions and order, with tests of clipping, cap/unknown fallback, cursor loops, no-oracle arguments and immediate complete stop; bind its exact merged source/fingerprint in pre-arm receipt. This JSON does not pretend that code exists. V3 additionally requires exact public body/completeness field mapping and named tests of empty file, trailing LF, no trailing LF, CRLF, BOM, Unicode including a surrogate pair split between pages, opaque/repeated cursors, coherent revisions, clipped/noncursor-incomplete bodies, no short-hash credit, body reuse, no repeated outline, tenth-file continuation versus eleventh-file refusal, and unchanged no-oracle/immediate-complete-stop behavior. These tests are future implementation requirements, NOT executed proof in this metadata.",
+    "losslessFileHashProcedure": {
+      "begin": "First fixed full-body request has outline:false and no targets/cursor/session_id/if_rev. Record visible path, short revision and any visible commit/tree; they must agree with the declared scope/snapshot. Reuse a previously complete exact visible body or valid compound SHA instead of opening it again.",
+      "pageOrder": "Follow only each actual returned opaque cursor with the original request arguments unchanged except cursor. One real continuation before new discovery; repeated cursor/request, error or version change is terminal incomplete. Do not decode, construct or seek by guessed UTF16/byte offsets.",
+      "append": "Append ONLY each actually visible parsed JSON.content string for that file body while its content section is open. Preserve exact characters including CR, LF, BOM, astral characters and trailing/no trailing newline. Later cursor pages for other sections must not re-add prior body content. Never use ToolResult.json/structuredContent/raw text beyond Episode.clip.",
+      "contentComplete": "Content is complete only after an uninterrupted chain from the first body page reaches public content-section exhaustion: actual string content plus untruncated content, or numeric dropped.content=0 with known shown.content=total.content for the remaining suffix. Positive/unknown dropped content with no usable real cursor, withheld/reference/count-only body or a clipped/invalid JSON page is incomplete. Counts are LINE counts of the remaining suffix, not original byte length. A cursor for another section does not negate already proven body EOF, but still follows normal priority1 unless STOP_COMPLETE.",
+      "derive": "After proven content EOF, concatenate decoded strings and SHA256 their UTF8 encoding exactly as the source application does. Any short revision prefix is only a consistency check, never a full SHA. Derive required source lines/columns from this same visible complete string and reuse it for all roles of that file.",
+      "failure": "Missing/mixed version guard, source path/snapshot mismatch, ambiguous callee token/column, lost content, unsupported completeness proof or exhausted cap => incomplete/error with all costs. No retry, hidden hash, newline inference, source oracle, fixture lookup or efficiency win."
+    }
+  },
+  "budgets": {
+    "maxPolicyToolCalls": 15,
+    "responseBudgetTokensPerCall": 2000,
+    "officialResponseTokenBudget": 40000,
+    "officialPerCallVisibleChars": 100000,
+    "maxFileReads": 10,
+    "budgetStopMetric": "ONLY existing Episode.tokens=sum official response estimates, plus existing call/file caps. Combined overhead is separately reported/accepted, not silently made a new stop budget.",
+    "schema": "same actual reader-account tools/list descriptors+initialize instructions; reader has zero prompts. Record exact shared schema prefix once per case episode in combined accounting, not as an official response or policy tool call. All bootstrap RPCs/results retained separately; no provider cache assumption.",
+    "fileCapSemantics": "Clarification of existing official Caps.maxFiles=10: ten distinct observed repository file paths opened through read_file. Outline/ranged/full-body/pages of the same file reuse that slot but EVERY invocation costs a policy call and official response estimate. Notes/graph/grep/failed calls likewise remain charged policy calls/responses; no uncharged discovery. This does not change any numeric cap or create a combined-cost stop budget."
+  },
+  "metricsAndCriteria": {
+    "source": "Official merged benchmarks/run.ts with independently reviewed reader+notes/obligation collector extension and normal CI bench/gate; current admin/code-only adapter does NOT implement this. No collection or numbers until merged implementation and receipt bindings.",
+    "reportFields": [
+      "existing official response-only R and calls",
+      "new Q,S,requestEstimate,C components with exact serialized input hashes",
+      "full-complete response/combined/calls fields, not first-gold",
+      "per-case/family/instance all missed,uncited,abstained,error,incorrect-extra obligations and source version/citation validity",
+      "all bootstrap/request/visible/clipping/cursor traces and exact collector/app/corpus/tool schema fingerprints"
+    ],
+    "acceptance": "All three fixed cases in all three matched instances must be complete+correct+source-qualified/usable-cited in BOTH arms with no coverage loss. Then aggregate over these SAME nine episodes per arm: compound must be STRICTLY LOWER on policy tool calls AND existing official response-only R AND explicitly separate combined C. Per-case increases/ties reported plainly; no partial/error episode counted as efficiency win, no case dropping/gold/budget relaxation. The extra C criterion is an additional conservative narrow-cohort condition, not a redefinition of official R.",
+    "boundary": "Only this author-exposed structural NON-HOLDOUT675 API cohort. Not native quality/conversation/provider billing/cache/hardware/whole675/1122 six-suite/1061/production/held gate acceptance."
+  },
+  "gatesBeforeCollection": [
+    "independent approval/freezing of this complete-obligation manifest and deterministic policy/serialization decisions",
+    "independent code-scope+data approval, publication/normal CI/integration of actual app candidate; exact runtime hash bound in receipt",
+    "official runner/policy extension implemented/reviewed/merged with its focused/direct-caller checks and exact fingerprint; no placeholder executor",
+    "public availability of exact corpus088 ancestor and all byte/hash annotation checks",
+    "private isolated lab admission/storage/heavy FIFO and normal OPS execution ownership; no production-note corpus/no new paid/native/browser/project action"
+  ],
+  "authority": "675 v3 complete-obligation contract plus independentv1review82CA: unchanged accepted static corpus/gold, fixed observable state priority and explicit separate R/C equations. Revised metadata proposal only; independent freeze and reviewed merged functioning collector still required. V3 is ONLY a proposed compatibility revision of the observable retrieval procedure after independently observed source drift; independent approval/freeze is required before collector code contract or collection. This does not release storage, GUI, production, paid/native, semantic/ranking or Rust gates.",
+  "predecessor": {
+    "version": "675-observable-collector-v2",
+    "bytes": 35860,
+    "sha256": "d334aee64c4d3af596cb79136eb1ef21e38aef17c6350746b8886248cb6b0e82",
+    "approval": "https://github.com/PIIIX-org/chapters/issues/675#issuecomment-7363032232",
+    "executionHold": "https://github.com/PIIIX-org/chapters/issues/675#issuecomment-7364606508",
+    "whyRevision": "Preimplementation wire review proves read_file.hash is only 16 hex. V2 priority6 would repeat an outline without obtaining the required full SHA, and priority9 ranged metadata cannot supply a full-file SHA. Preserve V2 bytes/public history; no measurements were made under it.",
+    "earlierLineage": {
+      "path": "local://675-nonholdout-obligation-manifest-v1-20261203.json",
+      "bytes": 23330,
+      "sha256": "7ab5fe3ac6d9c30a7d71d91be7becf0b19b2d80351098553a83e9cf2477f3ff2",
+      "review": "675-nonholdout-manifest-v1-independent-review-20261203.md CHANGES_BEFORE_FREEZE; static corpus/gold accepted, collector/accounting clarified here"
+    }
+  },
+  "accounting": {
+    "version": "675-cost-accounting-v2",
+    "length": "JavaScript String.length UTF-16 code units; exact existing estimateTokens(s)=ceil(s.length/4), NOT UTF-8 bytes/provider tokenizer",
+    "visibleSerializer": "Concatenate all MCP content blocks with type=text in their returned order using a single LF between text strings, as existing adapter; do not include structuredContent a second time or use it to parse unseen data. Then Episode.clip to100000characters. All errors, real discovery/pages/continuations and source-version fields in visible string count unchanged. Nontext or unsupported payload terminates with error/no hidden credit; raw response retained.",
+    "canonicalJson": "Recursively sort object keys by JavaScript UTF-16 lexical order, preserve array order, emit compact JSON.stringify with no trailing newline/whitespace/BOM, preserve strings without Unicode normalization. Only JSON finite-number primitives; omit undefined object keys as actual transport does. This serializer is for supplementary Q/S/A records, NOT a rewrite of visible response text.",
+    "officialResponseEstimate": "R = sum_j ceil(visible_j.length/4). This is existing Episode.tokens; existing trace.tokens/caps/response-only metrics keep their meanings. No question/schema/request bytes added to R.",
+    "questionPrefix": "Q=canonicalJson({caseId,family,question,scope:{repositoryName,repositoryId,vaultId,indexedTree}}). questionPrefixEstimate=ceil(Q.length/4), once per case episode per arm, including supplied scope/tree identifiers but no gold. Identical Q bytes required for matched arms.",
+    "schemaPrefix": "S=canonicalJson({tools:actualSdkToolsInReturnedOrder,instructions:actualInitializeInstructions,prompts:[]}). schemaPrefixEstimate=ceil(S.length/4), once per case episode per arm. Identical S bytes required. No assumption of provider prompt caching. SDKinitialize/tools-list acquisition is bootstrap, not an extra policy tools/call or Episode response; raw bootstrap trace is retained.",
+    "requestEstimate": "A_j=canonicalJson({name:actualToolName,arguments:actualSentArguments}). requestEstimate=sum_j ceil(A_j.length/4), once for EVERY actual policy request including failures/pages/continuations. No RPCid,sessionid,HTTPheaders,timestamps or imagined chat framing; these are not offered model arguments.",
+    "combinedEpisodeEstimate": "C = R + questionPrefixEstimate + schemaPrefixEstimate + requestEstimate. NEW supplementary explicit estimate, NEVER labelled existing official token usage/provider billing/conversation tokens. Do not charge each growing transcript repeatedly; no native conversation claim.",
+    "completionFields": "Existing tokensToGold remains FIRST matching gold only and is never headline for completion. Existing tokensToAllGold remains existing line-coverage field. Add separately named obligations.complete,obligations.responsesToCompleteOfficial,obligations.combinedToComplete,obligations.callsToComplete; these are null on any not-fully-correct/source-cited episode.",
+    "frequency": "One Q and S per case episode (3cases x3instances x2arms), one A and one visible response cost per actual policy call, all cases/results retained. Canonical formatter/hashing/visible parser computation is local scripted CPU work, not an unobserved tool call; any data acquisition for it is a charged real call."
+  },
+  "sourceDriftEvidence": {
+    "applicationSourceReviewed": "66a8e5a84046b85851f478f547cc4e6f4071ea3c",
+    "readFile": "server/src/mcp/server.ts2569-2588: ready=file.contentHash.slice(0,16); public hash is this short revision, possibly with index suffix. The version spread has only commit/tree (server/src/repositories/store.ts36-40), not full file SHA.",
+    "losslessPublicContent": "server/src/mcp/server.ts2614 and server/src/mcp/response.ts711,739-755: normal read_file content is an unchanged JS-string slice carried in JSON.content, not a re-rendered line join. JSON parsing preserves the string. Cursor positions are INTERNAL UTF16 offsets, NOT byte offsets; the policy treats cursors as opaque.",
+    "publicSectionCounts": "response.ts713-715,747-749: shown/total/dropped.content count lines in the remaining suffix; total is NOT original byte or character length. A split line counts where it ends. Never turn these counts into guessed byte/character cursor offsets.",
+    "existingFileCap": "Official merged1158 source51ceb902c687d7191cc8f8527a17820ca619611f, benchmarks/lib/policies.ts: files is a dynamic distinct-path Set checked only before opening a new path; ranged/page calls remain individually charged. V3 clarifies that same maxFiles=10 semantics, not ten arbitrary page requests.",
+    "classification": "Read-only source compatibility finding, not runtime proof, benchmark output, API-produced gold, hardware comparison or permission to change public API/schema."
+  }
+}

@@ -106,11 +106,16 @@ on:
         description: 'Run the nightly-alert job as a dry run (reads the lab-nightly issue, posts nothing)'
         type: boolean
         default: false
+      obligations_approval:
+        description: 'Owner-approved 675 JSON; empty = OFF. Requires reviewed merged sources and explicit pre-arm approval.'
+        required: false
+        type: string
+        default: ''
 
 # The nightly gets its own group, so a dispatch or PR on dev never cancels it.
 concurrency:
-  group: elara-lab-${{ github.event_name == 'schedule' && 'nightly' || github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'schedule' }}
+  group: elara-lab-${{ github.event_name == 'workflow_dispatch' && inputs.obligations_approval != '' && '675-obligations' || github.event_name == 'schedule' && 'nightly' || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'schedule' && !(github.event_name == 'workflow_dispatch' && inputs.obligations_approval != '') }}
 
 permissions:
   contents: read
@@ -151,6 +156,7 @@ jobs:
           QUEUE_REF: ${{ github.event.merge_group.head_ref }}
           INPUT_TIER: ${{ inputs.tier }}
           INPUT_BENCH: ${{ inputs.bench }}
+          INPUT_OBLIGATIONS_APPROVAL: ${{ inputs.obligations_approval }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
@@ -164,7 +170,10 @@ jobs:
           fi
           case "$GITHUB_EVENT_NAME" in
             schedule) tier=full; bench=all ;;
-            workflow_dispatch) tier="$INPUT_TIER"; bench="$INPUT_BENCH" ;;
+            workflow_dispatch)
+              if [ -n "$INPUT_OBLIGATIONS_APPROVAL" ]; then tier=none; bench=none
+              else tier="$INPUT_TIER"; bench="$INPUT_BENCH"; fi
+              ;;
             push) tier=fast; bench=none ;;
             pull_request|merge_group)
               if [ "$BASE_REF" = prod ]; then
@@ -437,6 +446,102 @@ jobs:
           path: bench-gate/
           retention-days: 90
 
+  # The frozen 675 cohort is opt-in, serial and separate from ordinary benchmarks.
+  # Its shared source preflight runs before dependencies or an app are started.
+  obligations-675-first:
+    name: Obligations 675 (1)
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.obligations_approval != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/obligation-instance
+        with:
+          approval: ${{ inputs.obligations_approval }}
+          instance: '1'
+
+  obligations-675-second:
+    name: Obligations 675 (2)
+    needs: obligations-675-first
+    if: github.event_name == 'workflow_dispatch' && inputs.obligations_approval != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/obligation-instance
+        with:
+          approval: ${{ inputs.obligations_approval }}
+          instance: '2'
+
+  obligations-675-third:
+    name: Obligations 675 (3)
+    needs: obligations-675-second
+    if: github.event_name == 'workflow_dispatch' && inputs.obligations_approval != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/obligation-instance
+        with:
+          approval: ${{ inputs.obligations_approval }}
+          instance: '3'
+
+  obligations-675-gate:
+    name: Obligations 675 gate
+    needs: [obligations-675-first, obligations-675-second, obligations-675-third]
+    if: always() && github.event_name == 'workflow_dispatch' && inputs.obligations_approval != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: ./.github/actions/obligation-instance
+        with:
+          approval: ${{ inputs.obligations_approval }}
+          mode: aggregate
+      - name: Require all three serial jobs to have succeeded
+        if: always()
+        env:
+          FIRST: ${{ needs.obligations-675-first.result }}
+          SECOND: ${{ needs.obligations-675-second.result }}
+          THIRD: ${{ needs.obligations-675-third.result }}
+        run: |
+          test "$FIRST" = success
+          test "$SECOND" = success
+          test "$THIRD" = success
+
   # #683: the session benchmark (benchmarks/session/run.ts), by hand only:
   #   gh workflow run elara-lab.yml --ref <branch> -f tier=none -f bench=none -f bench_session=session
   # A re-reading scripted agent on the premise suites; `session` runs it
@@ -445,7 +550,7 @@ jobs:
   # instances, like the bench job. Not a gate: the premise benchmark and its
   # fingerprint do not depend on it.
   bench-session:
-    if: github.event_name == 'workflow_dispatch' && inputs.bench_session != 'none'
+    if: github.event_name == 'workflow_dispatch' && inputs.bench_session != 'none' && inputs.obligations_approval == ''
     runs-on: ubuntu-latest
     timeout-minutes: 360
     strategy:
@@ -502,7 +607,7 @@ jobs:
   # as skipped with its reason; wrong vectors or a blocked event loop fail the
   # job, which the nightly alert (#706) reports.
   real-model:
-    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'full')
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.tier == 'full' && inputs.obligations_approval == '')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     services:
@@ -567,7 +672,7 @@ jobs:
     if: >-
       always() && github.repository == 'PIIIX-org/chapters' &&
       ((github.event_name == 'schedule' && github.ref == 'refs/heads/dev') ||
-      (github.event_name == 'workflow_dispatch' && inputs.alert_dry_run))
+      (github.event_name == 'workflow_dispatch' && inputs.alert_dry_run && inputs.obligations_approval == ''))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
