@@ -1,6 +1,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import type { FastifyInstance } from 'fastify'
 import { buildApp } from '../src/app.js'
+import { sql } from '../src/db/client.js'
 import { flushEmbeddings } from '../src/search/embedding-queue.js'
 import { createActiveUser, loginCookie } from './helpers.js'
 
@@ -12,6 +13,67 @@ let vaultId: string
 interface GraphResponse {
   nodes: Array<{ id: string; path: string; community: number }>
   edges: Array<{ source: string; target: string; kind: string }>
+}
+
+async function captureGraphFailure() {
+  try {
+    const snapshot = await sql.begin('isolation level repeatable read read only', async (tx) => {
+      await tx`SET LOCAL statement_timeout = '1000ms'`
+      const notes = await tx`
+        SELECT id, path, seq::text FROM notes
+        WHERE vault_id = ${vaultId} AND deleted_at IS NULL
+        ORDER BY path LIMIT 8
+      `
+      const blocks = await tx`
+        SELECT b.owner_id, b.block_id, b.kind, b.content_hash, b.owner_version,
+               b.embed_key, b.embedding IS NULL AS embedding_missing
+        FROM blocks b JOIN notes n ON b.owner_type = 'note' AND b.owner_id = n.id
+        WHERE n.vault_id = ${vaultId} AND n.deleted_at IS NULL
+        ORDER BY b.owner_id, b.block_id LIMIT 32
+      `
+      const edges = await tx`
+        SELECT e.node_a_id, e.node_b_id, e.similarity
+        FROM semantic_edges e
+        JOIN notes a ON e.node_a_type = 'note' AND e.node_a_id = a.id
+        JOIN notes b ON e.node_b_type = 'note' AND e.node_b_id = b.id
+        WHERE a.vault_id = ${vaultId} AND b.vault_id = ${vaultId}
+          AND a.deleted_at IS NULL AND b.deleted_at IS NULL
+        ORDER BY e.node_a_id, e.node_b_id LIMIT 32
+      `
+      const jobs = await tx`
+        SELECT id::text, kind, attempts, last_error IS NOT NULL AS has_error,
+               lease_until, created_at, done_at
+        FROM jobs
+        WHERE payload->>'vaultId' = ${vaultId}
+           OR payload->>'ownerId' IN (
+             SELECT id::text FROM notes WHERE vault_id = ${vaultId}
+           )
+           OR payload->>'noteId' IN (
+             SELECT id::text FROM notes WHERE vault_id = ${vaultId}
+           )
+        ORDER BY id LIMIT 32
+      `
+      const similarities = await tx`
+        SELECT x.owner_id AS source, y.owner_id AS target,
+               max(1 - (x.embedding <=> y.embedding)) AS similarity
+        FROM blocks x
+        JOIN notes a ON x.owner_type = 'note' AND x.owner_id = a.id
+        JOIN blocks y ON y.owner_type = 'note' AND x.owner_id < y.owner_id
+        JOIN notes b ON y.owner_id = b.id
+        WHERE a.vault_id = ${vaultId} AND b.vault_id = ${vaultId}
+          AND a.deleted_at IS NULL AND b.deleted_at IS NULL
+          AND x.embedding IS NOT NULL AND y.embedding IS NOT NULL
+        GROUP BY x.owner_id, y.owner_id
+        ORDER BY x.owner_id, y.owner_id LIMIT 16
+      `
+      return { vaultId, notes, blocks, edges, jobs, similarities }
+    })
+    const record = JSON.stringify(snapshot)
+    if (Buffer.byteLength(record) > 32768) throw new RangeError('graph diagnostic exceeds32KiB')
+    console.error('GRAPH_SEARCH_DIAGNOSTIC ' + record)
+  } catch (error) {
+    console.error('GRAPH_SEARCH_DIAGNOSTIC_FAILED ' + (error instanceof Error ? 'Error' : 'UnknownError'))
+  }
 }
 
 async function createNote(
@@ -58,7 +120,8 @@ beforeAll(async () => {
 afterAll(async () => app.close())
 
 describe('graph', () => {
-  it('assembles extracted, structural, and semantic edges with communities', async () => {
+  it('assembles extracted, structural, and semantic edges with communities', async (context) => {
+    context.onTestFailed(captureGraphFailure)
     const res = await app.inject({
       method: 'GET',
       url: `/api/vaults/${vaultId}/graph`,
