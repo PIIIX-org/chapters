@@ -7,13 +7,18 @@ import {
   fetchIntoMirror,
   markMirrorSynced,
   mirrorHasCommit,
+  gitMirrorDir,
+  resolveMirrorRef,
+  MirrorRefError,
   objectFormatOf,
   openMirror,
+  recordMirrorSource,
   remoteHead,
   scanMirrorTree,
   withMirrorLock,
   type RemoteHead,
 } from './git-mirror.js'
+import { sourceIdentity } from './source-identity.js'
 import { authenticatedUrl, redactGitSecrets, splitGitUrlCredential } from './git-remote.js'
 import { isSafeGitUrl } from './permissions.js'
 import { listRepositoryFiles, syncRepositoryFiles } from './store.js'
@@ -52,7 +57,7 @@ export async function recordSyncFailure(repositoryId: string, error: unknown, me
 
 /**
  * Git URL ingestion (spec 8, #684): an unchanged remote HEAD costs one
- * `ls-remote` and nothing else. A moved one is fetched at depth 1 into the
+ * `ls-remote` plus local source/tree qualification. A moved one is fetched at depth 1 into the
  * repository's persistent mirror (git-mirror.ts), and only the files whose
  * blob differs from the last synced commit are read and handed to the store,
  * whose content-hash skip is the last guard against re-extracting a file.
@@ -87,21 +92,6 @@ export async function syncGitRepository(repositoryId: string): Promise<void> {
     let remote: RemoteHead | null = null
     try {
       remote = await remoteHead(cloneUrl)
-      // A row with no skip report was last synced before #465 indexed every
-      // tracked file: sync once more so a committed build/ shows up.
-      if (remote && repo.lastSyncedCommit && remote.commit === repo.lastSyncedCommit && repo.skippedFiles) {
-        recordCacheLookup('git_mirror', true)
-        await db
-          .update(repositories)
-          .set({
-            syncStatus: 'idle',
-            lastSyncedAt: new Date(),
-            lastSyncError: null,
-          })
-          .where(eq(repositories.id, repositoryId))
-        recordJob('sync', 'ok', repositoryId)
-        return
-      }
     } catch (lsErr) {
       // git errors can echo the authenticated clone URL (#383).
       const detail = lsErr instanceof Error ? lsErr.message : String(lsErr)
@@ -110,15 +100,48 @@ export async function syncGitRepository(repositoryId: string): Promise<void> {
       )
     }
 
-    recordCacheLookup('git_mirror', false)
     const synced = await withMirrorLock(repositoryId, async () => {
       // Read again under the lock: an overlapping sync may have indexed a
       // newer commit (the diff base), or a delete removed the row (its
       // mirror goes after this, and none may be created again).
       const current = (await db.select().from(repositories).where(eq(repositories.id, repositoryId)))[0]
       if (!current) return false
-      const dir = await openMirror(repositoryId, remote ? objectFormatOf(remote.commit) : null)
+      // The URL fetched from and the identity stamped must come from one row: a source replaced since this sync began is not
+      // synced under the old row's URL (the message is plain text, no URL or credential; the next sync starts from the new row).
+      if (sourceIdentity(current) !== sourceIdentity(repo) || current.gitCredentialEncrypted !== repo.gitCredentialEncrypted) {
+        throw new Error('the repository source changed during this sync; it is synced again from the new source')
+      }
+      const source = sourceIdentity(current)
+      if (remote && current.lastSyncedCommit && remote.commit === current.lastSyncedCommit && current.skippedFiles) {
+        const dir = gitMirrorDir(repositoryId)
+        let usable = false
+        try {
+          await resolveMirrorRef(dir, source, undefined, current.lastSyncedCommit, current.defaultBranch)
+          usable = await mirrorHasCommit(dir, current.lastSyncedCommit)
+        } catch (err) {
+          if (!(err instanceof MirrorRefError) || err.kind !== 'unsynced') throw err
+        }
+        if (usable) {
+          const latest = (await db.select().from(repositories).where(eq(repositories.id, repositoryId)))[0]
+          if (!latest || sourceIdentity(latest) !== source || latest.gitCredentialEncrypted !== current.gitCredentialEncrypted) {
+            throw new Error('the repository source changed during this sync; it is synced again from the new source')
+          }
+          recordCacheLookup('git_mirror', true)
+          await db.update(repositories).set({ syncStatus: 'idle', lastSyncedAt: new Date(), lastSyncError: null }).where(eq(repositories.id, repositoryId))
+          return true
+        }
+      }
+      recordCacheLookup('git_mirror', false)
+      // A mirror recorded for another source is deleted before anything is fetched into it, so none of its refs stay resolvable.
+      const dir = await openMirror(repositoryId, remote ? objectFormatOf(remote.commit) : null, source)
       const headCommit = await fetchIntoMirror(dir, cloneUrl, remote?.branch ?? null)
+      // The fetch took time: the row is read again, and nothing is stamped (nor indexed) for a source that was replaced meanwhile.
+      const latest = (await db.select().from(repositories).where(eq(repositories.id, repositoryId)))[0]
+      if (!latest || sourceIdentity(latest) !== source || latest.gitCredentialEncrypted !== current.gitCredentialEncrypted) {
+        throw new Error('the repository source changed during this sync; it is synced again from the new source')
+      }
+      // Ref views serve this mirror only for the source that filled it: stamped once the fetch has succeeded and the source still stands.
+      await recordMirrorSource(dir, source)
       // A row with no skip report predates #465 (see above): read every file once.
       const previous =
         current.lastSyncedCommit && current.skippedFiles && (await mirrorHasCommit(dir, current.lastSyncedCommit))
