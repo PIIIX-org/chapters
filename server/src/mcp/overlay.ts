@@ -32,7 +32,7 @@ export async function overlayHits(
   query: string,
   base: readonly SymbolSearchResult[],
   opts: { kind?: string; limit: number; caller?: string },
-): Promise<{ hits: OverlayResult[]; skipped: string[]; unparsed: Record<string, string>; stale: string[] }> {
+): Promise<{ hits: OverlayResult[]; skipped: string[]; unparsed: Record<string, string>; stale: string[]; truncated: Record<string, string> }> {
   let found
   try {
     found = await overlaySymbols(repositoryId, patches, { caller: opts.caller })
@@ -64,5 +64,5 @@ export async function overlayHits(
     }
     ;(s.name.toLowerCase() === wanted || inner.toLowerCase() === wanted ? exact : rest).push(hit)
   }
-  return { hits: [...exact, ...rest, ...base.filter((r) => !found.changed.has(r.path))].slice(0, opts.limit), skipped: found.skipped, unparsed: found.unparsed, stale: found.stale }
+  return { hits: [...exact, ...rest, ...base.filter((r) => !found.changed.has(r.path))].slice(0, opts.limit), skipped: found.skipped, unparsed: found.unparsed, stale: found.stale, truncated: found.truncated }
 }

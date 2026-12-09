@@ -157,6 +157,7 @@ export interface OverlaySymbol extends ExtractedSymbol {
  * apply the diff to; left out, the rest is answered), and files whose Swift parse could not be had (`unparsed` says
  * why: over its deadline or limits, or the parser process busy or failing); those keep their indexed symbols
  * (not in `changed`): an answer must not tell an agent that a symbol does not exist because a parse was missing.
+ * `truncated` maps partially extracted paths to reasons: returned symbols are valid, but others may be missing.
  * `stale`: files whose stored content is not the blob the diff
  * says it was made against (git's `index` line), so the diff is against another commit; their hunks applied anyway.
  * At most `OVERLAY_MAX_PARSED` characters are parsed, edge sites are not extracted. `caller` (an MCP connection)
@@ -166,13 +167,14 @@ export async function overlaySymbols(
   repositoryId: string,
   patches: readonly FilePatch[],
   options: { caller?: string } = {},
-): Promise<{ symbols: OverlaySymbol[]; changed: Set<string>; skipped: string[]; unparsed: Record<string, string>; stale: string[] }> {
+): Promise<{ symbols: OverlaySymbol[]; changed: Set<string>; skipped: string[]; unparsed: Record<string, string>; stale: string[]; truncated: Record<string, string> }> {
   const modified = patches.filter((p) => p.status !== 'added').map((p) => p.path)
   const stored = modified.length === 0 ? [] : await db.select({ path: repositoryFiles.path, content: repositoryFiles.content }).from(repositoryFiles).where(and(eq(repositoryFiles.repositoryId, repositoryId), inArray(repositoryFiles.path, modified)))
   const contents = new Map(stored.map((f) => [f.path, f.content]))
   const symbols: OverlaySymbol[] = []
   const skipped: string[] = []
   const unparsed: Record<string, string> = Object.create(null)
+  const truncated: Record<string, string> = Object.create(null)
   const stale: string[] = []
   let parsed = 0
   for (const p of [...patches].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))) {
@@ -201,7 +203,8 @@ export async function overlaySymbols(
       unparsed[p.path] = found.skipped
       continue
     }
+    if (found.truncated) truncated[p.path] = found.truncated
     for (const s of found.symbols) symbols.push({ ...s, path: p.path, snippet: [...lines.slice(s.startLine - 1, Math.min(s.endLine, s.startLine + 7)).join('\n')].slice(0, 400).join('') })
   }
-  return { symbols, changed: new Set(patches.map((p) => p.path).filter((path) => !Object.hasOwn(unparsed, path))), skipped, unparsed, stale }
+  return { symbols, changed: new Set(patches.map((p) => p.path).filter((path) => !Object.hasOwn(unparsed, path))), skipped, unparsed, stale, truncated }
 }
