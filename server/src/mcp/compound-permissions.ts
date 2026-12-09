@@ -121,7 +121,7 @@ export async function compoundPermissions(
   // Charge bounded UUID comparisons before canonicalizing the selected set.
   work.visit(vaultIds.length * 36 * 16)
   vaultIds.sort()
-  const resolved = resources ?? { vaultIds, repositoryIds: target?.repositoryId ? [target.repositoryId] : [] }
+  const resolved = resources ?? { vaultIds, repositoryIds: target?.repositoryId ? [target.repositoryId.toLowerCase()] : [] }
   const epochs = { permission: row.permission, vaults: row.vaults, repositories: row.repositories }
   work.json(epochs, 2)
   if (recovery) {

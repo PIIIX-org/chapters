@@ -244,7 +244,7 @@ export async function loadCodeExplanation(repositoryId: string, target: ExplainC
     }
     const overflow = keys.length > 50
     keys = keys.slice(0, 50)
-    const ambiguous = target.kind === 'symbol' && new Set(keys.map((key) => `${key.fileId}\0${key.symbol ?? key.id}`)).size > 1
+    const ambiguous = target.kind === 'symbol' && (overflow || new Set(keys.map((key) => `${key.fileId}\0${key.symbol ?? key.id}`)).size > 1)
     const referenceDefinitions = target.kind === 'range' || ambiguous
     if (referenceDefinitions) {
       keys = keys.filter((key) => {

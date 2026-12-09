@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi, type Mock } from 'vitest'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { mockJsonResponse } from '../../lib/api'
 import { expectNoA11yViolations } from '../../test/axe'
@@ -148,6 +148,104 @@ function renderAccountPanel() {
 }
 
 describe('VaultMcpPanel', () => {
+  it('requires explicit read_note consent for a vault note explainer', async () => {
+    const fetchMock = stubFetch({ connections: [] })
+    const user = userEvent.setup()
+    renderPanel('v1', 'read')
+
+    await screen.findByText('No MCP connections for this vault yet.')
+    const name = screen.getByLabelText('New connection')
+    await user.type(name, 'Note explainer')
+    const form = name.closest('form')!
+    const limit = screen.getByLabelText('Limit this token to specific tools')
+    await user.click(limit)
+    let group = await screen.findByRole('group', { name: 'Allowed tools' })
+    let symbols = await within(group).findByLabelText(/find_symbols/)
+    let readNote = within(group).getByLabelText(/read_note/)
+    const create = screen.getByRole('button', { name: 'Create' })
+
+    expect(symbols).not.toBeChecked()
+    expect(readNote).not.toBeChecked()
+    expect(within(group).queryByLabelText(/list_vaults/)).toBeNull()
+    expect(within(group).queryByLabelText(/create_note/)).toBeNull()
+    expect(screen.getByLabelText('Access')).toHaveValue('read')
+    expect(screen.getByLabelText('Profile')).toHaveValue('reader')
+
+    await user.click(symbols)
+    expect(readNote).not.toBeChecked()
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      'Vault find_symbols explains notes and requires read_note. Select read_note explicitly.',
+    )
+    expect(create).toBeDisabled()
+    fireEvent.submit(form)
+    await user.tab()
+    expect(fetchMock.mock.calls.some(
+      (c) => c[0] === '/api/mcp-connections' && (c[1] as RequestInit)?.method === 'POST',
+    )).toBe(false)
+
+    await user.click(readNote)
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(create).toBeEnabled()
+
+    // Explicit selections survive turning the restriction off and back on.
+    await user.click(limit)
+    await user.click(limit)
+    group = await screen.findByRole('group', { name: 'Allowed tools' })
+    symbols = await within(group).findByLabelText(/find_symbols/)
+    readNote = within(group).getByLabelText(/read_note/)
+    expect(symbols).toBeChecked()
+    expect(readNote).toBeChecked()
+    expect(create).toBeEnabled()
+
+    await user.click(readNote)
+    expect(readNote).not.toBeChecked()
+    expect(create).toBeDisabled()
+    fireEvent.submit(form)
+    await user.tab()
+    expect(fetchMock.mock.calls.some(
+      (c) => c[0] === '/api/mcp-connections' && (c[1] as RequestInit)?.method === 'POST',
+    )).toBe(false)
+
+    await user.click(limit)
+    expect(create).toBeEnabled()
+    await user.click(limit)
+    group = await screen.findByRole('group', { name: 'Allowed tools' })
+    symbols = await within(group).findByLabelText(/find_symbols/)
+    readNote = within(group).getByLabelText(/read_note/)
+    expect(symbols).toBeChecked()
+    expect(readNote).not.toBeChecked()
+    expect(create).toBeDisabled()
+
+    await user.click(readNote)
+    expect(create).toBeEnabled()
+    await user.click(create)
+    expect(await screen.findByText('mcp_live_secret_token')).toBeInTheDocument()
+    expect(postBody(fetchMock)).toEqual({
+      name: 'Note explainer', scope: 'vault', vaultId: 'v1', access: 'read', profile: 'reader',
+      allowedTools: ['find_symbols', 'read_note'],
+    })
+  })
+
+  it('does not require read_note for an account token limited to find_symbols', async () => {
+    const fetchMock = stubFetch({ connections: [] })
+    const user = userEvent.setup()
+    renderAccountPanel()
+
+    await screen.findByText('No account-wide MCP connections yet.')
+    await user.type(screen.getByLabelText('New connection'), 'Code searcher')
+    await user.click(screen.getByLabelText('Limit this token to specific tools'))
+    const group = await screen.findByRole('group', { name: 'Allowed tools' })
+    await user.click(await within(group).findByLabelText(/find_symbols/))
+    expect(within(group).getByLabelText(/read_note/)).not.toBeChecked()
+    expect(screen.queryByRole('alert')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Create' })).toBeEnabled()
+    await user.click(screen.getByRole('button', { name: 'Create' }))
+    expect(await screen.findByText('mcp_live_secret_token')).toBeInTheDocument()
+    expect(postBody(fetchMock)).toEqual({
+      name: 'Code searcher', scope: 'account', access: 'write', profile: 'writer', allowedTools: ['find_symbols'],
+    })
+  })
+
   afterEach(() => {
     vi.unstubAllGlobals()
   })
@@ -343,29 +441,6 @@ describe('VaultMcpPanel', () => {
     await user.click(screen.getByRole('button', { name: 'Create' }))
     await waitFor(() => expect(fetchMock.mock.calls.some((c) => (c[1] as RequestInit)?.method === 'POST')).toBe(true))
     expect(postBody(fetchMock)).toEqual({ name: 'Limited', scope: 'vault', vaultId: 'v1', access: 'write', profile: 'writer', allowedTools: ['read_note'] })
-  })
-
-  it('offers and submits compound note explanations for a read-only vault token without widening its tools', async () => {
-    const fetchMock = stubFetch({ connections: [] })
-    const user = userEvent.setup()
-    renderPanel('v1', 'read')
-
-    await screen.findByText('No MCP connections for this vault yet.')
-    await user.type(screen.getByLabelText('New connection'), 'Note explainer')
-    await user.click(screen.getByLabelText('Limit this token to specific tools'))
-    const group = await screen.findByRole('group', { name: 'Allowed tools' })
-    const symbols = await within(group).findByLabelText(/find_symbols/)
-    expect(symbols).not.toBeChecked()
-    expect(within(group).queryByLabelText(/list_vaults/)).toBeNull()
-    expect(within(group).queryByLabelText(/create_note/)).toBeNull()
-    expect(screen.getByLabelText('Access')).toHaveValue('read')
-    expect(screen.getByLabelText('Profile')).toHaveValue('reader')
-
-    await user.click(symbols)
-    await user.click(screen.getByRole('button', { name: 'Create' }))
-    await waitFor(() => expect(postBody(fetchMock)).toEqual({
-      name: 'Note explainer', scope: 'vault', vaultId: 'v1', access: 'read', profile: 'reader', allowedTools: ['find_symbols'],
-    }))
   })
 
   it("the allow-list leaves out tools that need more than the user's own permission on the vault (#649)", async () => {

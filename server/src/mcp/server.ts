@@ -3336,7 +3336,7 @@ function buildServer(auth: McpAuth, toolDiscovery = false): { server: McpServer;
         if (args.depth !== undefined) throw new McpToolError('INVALID_ARGUMENT', '`depth` goes with `refs: \"impact\"`', { field: 'depth' })
         if (args.limit !== undefined) throw new McpToolError('INVALID_ARGUMENT', '`refs: \"explain\"` has fixed list sizes: leave out `limit`', { field: 'limit' })
         if (!work || !resources) throw new Error('compound scope was not resolved')
-        return explainAnswer(vaultId ? { vaultId } : { repositoryId: repositoryId!, vaultIds: resources.vaultIds }, refsArgs, work)
+        return explainAnswer(vaultId ? { vaultId } : { repositoryId: resources.repositoryIds[0]!, vaultIds: resources.vaultIds }, refsArgs, work)
       }
       refsArguments({ ...refsArgs, refs: args.refs })
       if (repositoryId) await requireRepositoryAccess(repositoryId)

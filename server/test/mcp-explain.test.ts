@@ -9,10 +9,10 @@ import { syncRepositoryFiles } from '../src/repositories/store.js'
 import { flushExtraction } from '../src/repositories/extraction-queue.js'
 import { flushEmbeddings } from '../src/search/embedding-queue.js'
 import { flushProjections } from '../src/notes/projector.js'
-import { updateNote } from '../src/notes/store.js'
-import { eq } from 'drizzle-orm'
+import { softDeleteNote, updateNote } from '../src/notes/store.js'
+import { eq, sql } from 'drizzle-orm'
 import { db } from '../src/db/client.js'
-import { notes } from '../src/db/schema.js'
+import { notes, repositories } from '../src/db/schema.js'
 import { createActiveUser, loginCookie } from './helpers.js'
 
 // #675: `find_symbols` with `refs: "explain"` answers where a symbol is, who calls it, which tests use it and which
@@ -77,7 +77,8 @@ beforeAll(async () => {
   cookie = await loginCookie(app, user.email)
   owner = await connect(user.email, 'explain-owner')
   stranger = await connect((await createActiveUser()).email, 'explain-stranger')
-  repoId = (await app.inject({ method: 'POST', url: '/api/repositories', headers: { cookie }, body: { name: 'explain-repo', ingestionMethod: 'agent_push' } })).json<{ id: string }>().id
+  repoId = 'a675cafe-6f18-4b77-9b37-676988114300'
+  await db.insert(repositories).values({ id: repoId, name: 'explain-repo', ownerId: user.id, ingestionMethod: 'agent_push' })
   pinned = await connect(user.email, 'explain-pinned', { scope: 'repository', repositoryId: repoId })
   const files: Record<string, string> = {
     'src/store.ts': STORE,
@@ -198,5 +199,92 @@ describe('find_symbols refs: explain', () => {
     expect(pin.isError, pin.text.slice(0, 200)).toBe(false)
     expect(JSON.parse(pin.text).symbol.name).toBe('persist')
     expect(pin.text).not.toContain('why-persist')
+  })
+
+  it('does not resolve a bare name across the 50-definition boundary', async () => {
+    const created = await app.inject({
+      method: 'POST', url: '/api/repositories', headers: { cookie },
+      body: { name: 'explain-overload-boundary', ingestionMethod: 'agent_push' },
+    })
+    expect(created.statusCode).toBe(200)
+    const repositoryId = created.json<{ id: string }>().id
+    const overloads = Array.from({ length: 50 }, (_, i) =>
+      `  void hit(${Array.from({ length: i }, (_, j) => `int p${j}`).join(', ')}) {}`,
+    )
+    const files = [
+      { path: 'a/A.java', content: `class A {\n${overloads.join('\n')}\n}\n` },
+      { path: 'z/B.java', content: 'class B {\n  void hit() {}\n}\n' },
+    ]
+    await syncRepositoryFiles(repositoryId, files, files.map((file) => file.path))
+    await flushExtraction()
+
+    const rows = await db.execute(sql`
+      SELECT b.id, b.inner_path AS "innerPath"
+      FROM blocks b JOIN repository_files f ON f.id = b.owner_id
+      WHERE b.container_id = ${repositoryId}::uuid AND b.owner_type = 'code'
+        AND b.kind = 'symbol' AND b.inner_path IN ('A.hit', 'B.hit')
+      ORDER BY f.path COLLATE "C", b.start_line
+    `) as unknown as Array<{ id: string; innerPath: string }>
+    expect(rows.filter((row) => row.innerPath === 'A.hit')).toHaveLength(50)
+    expect(rows.filter((row) => row.innerPath === 'B.hit')).toHaveLength(1)
+
+    const bare = await ask(owner, { repositoryId, query: 'hit', budget_tokens: 25000 })
+    expect(bare.isError, bare.text).toBe(false)
+    const answer = JSON.parse(bare.text)
+    expect(answer.definitionOverflow).toBe(true)
+    expect(answer.candidates).toHaveLength(1)
+    expect(answer).not.toHaveProperty('symbol')
+    expect(answer).not.toHaveProperty('callers')
+    expect(answer).not.toHaveProperty('tests')
+
+    for (const query of ['B.hit', rows.find((row) => row.innerPath === 'B.hit')!.id]) {
+      const exact = await ask(owner, { repositoryId, query, budget_tokens: 25000 })
+      expect(exact.isError, exact.text).toBe(false)
+      expect(JSON.parse(exact.text).symbol).toMatchObject({ at: 'z/B.java#L2', name: 'hit' })
+    }
+  })
+
+  it('continues an authorized account explanation using the same uppercase repository ID', async () => {
+    const repositoryId = repoId.toUpperCase()
+    for (const budget_tokens of [256, 384, 512, 640, 768, 1024, 1536, 2048]) {
+      const args = { repositoryId, query: 'persist', budget_tokens }
+      const first = await ask(owner, args)
+      expect(first.isError, first.text).toBe(false)
+      const page = JSON.parse(first.text)
+      const cursor = page.truncated && page.truncated.cursor
+      if (!cursor) continue
+      const next = await ask(owner, { ...args, cursor })
+      expect(next.isError, next.text).toBe(false)
+      expect(JSON.parse(next.text).symbol.id).toBe(page.symbol.id)
+      return
+    }
+    throw new Error('the explanation fixture did not produce a continuation')
+  })
+
+  it('includes a canonical UUID-linked citation for lowercase and uppercase account requests', async () => {
+    try {
+      const note = await app.inject({
+        method: 'POST', url: `/api/vaults/${vaultId}/notes`, headers: { cookie },
+        body: {
+          type: 'docs', name: 'uuid-citation',
+          body: `See [[repo:${repoId}/src/store.ts]].\n`,
+        },
+      })
+      expect(note.statusCode).toBe(200)
+      await flushEmbeddings()
+      await flushProjections()
+      for (const repositoryId of [repoId, repoId.toUpperCase()]) {
+        const result = await ask(owner, { repositoryId, query: 'persist', budget_tokens: 25000 })
+        expect(result.isError, result.text).toBe(false)
+        const answer = JSON.parse(result.text) as Answer
+        expect(answer.cites).toEqual(expect.arrayContaining([
+          expect.objectContaining({ vault: vaultId, at: expect.stringMatching(/^docs\/uuid-citation#L\d+/) }),
+        ]))
+      }
+    } finally {
+      await softDeleteNote(vaultId, 'docs/uuid-citation')
+      await flushEmbeddings()
+      await flushProjections()
+    }
   })
 })

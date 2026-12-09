@@ -74,6 +74,32 @@ afterAll(async () => {
 })
 
 describe('compound explanation authorization', () => {
+  it('allows a consented vault reader to explain notes but denies a find_symbols-only vault token', async () => {
+    const consented = await connect({
+      scope: 'vault', vaultId: vault, access: 'read', profile: 'reader',
+      allowedTools: ['find_symbols', 'read_note'],
+    })
+    const symbolsOnly = await connect({
+      scope: 'vault', vaultId: vault, access: 'read', profile: 'reader',
+      allowedTools: ['find_symbols'],
+    })
+
+    const result = await ask(consented, { query: 'docs/target', refs: 'explain' })
+    expect(result.error, result.text).toBe(false)
+    expect(result.text).toContain('docs/target')
+    expect(result.text).toContain('docs/citation')
+
+    const denied = await ask(symbolsOnly, { query: 'docs/target', refs: 'explain' })
+    expect(denied.error).toBe(true)
+    expect(denied.text).toMatch(/TOOL_NOT_ALLOWED/)
+    expect(denied.text).not.toContain('docs/target')
+    expect(denied.text).not.toContain('docs/citation')
+
+    const legacy = await ask(symbolsOnly, { query: 'alpha' })
+    expect(legacy.error).toBe(true)
+    expect(legacy.text).toMatch(/TOOL_NOT_ALLOWED/)
+  })
+
   it('uses the selected vault for account and vault pins, and rejects mixed and code selectors', async () => {
     for (const client of [account, pinnedVault]) {
       const result = await ask(client, { vaultId: vault, query: 'docs/target', refs: 'explain' })
