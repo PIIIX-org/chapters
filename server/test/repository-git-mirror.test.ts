@@ -185,7 +185,8 @@ describe('git sync into a persistent mirror (#684)', () => {
     await git.add('.')
     await git.commit('replacement not pushed to remote')
     const replacement = (await git.revparse(['HEAD'])).trim()
-    await mirror.raw(['fetch', '--quiet', '--no-tags', workDir, replacement])
+    // Retain the target in the fetch itself: this mirror prunes unreachable objects.
+    await mirror.raw(['fetch', '--quiet', '--no-tags', workDir, `${replacement}:refs/elara-tests/replacement-fixture`])
     await mirror.raw(['replace', original, replacement])
     // fetch.unpackLimit=1 deliberately packs mirrors. Move only this owned
     // fixture's packs outside lookup, then unpack complete objects as loose files.

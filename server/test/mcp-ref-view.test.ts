@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { simpleGit } from 'simple-git'
@@ -232,9 +233,9 @@ describe('ref and overlay consumers (#676/#471)', () => {
     let metadataConnection: number | undefined
     let writerCommitted = false
     try {
-      const psql = process.env.ELARA_TEST_PSQL
       const database = process.env.DATABASE_URL
-      if (!psql || !database) throw new Error('owned test psql and DATABASE_URL must be explicitly bound')
+      if (!database) throw new Error('owned test DATABASE_URL must be explicitly bound')
+      const postgresModule = createRequire(import.meta.url).resolve('postgres')
       await db.insert(repositoryFiles).values(original.map((f) => ({ ...f, repositoryId: push!.id, contentHash: 'stale', size: 1 })))
       REF_LIMITS.bytes = 128
       options.debug = (connection, query, parameters, ...rest) => {
@@ -244,13 +245,24 @@ describe('ref and overlay consumers (#676/#471)', () => {
         if (!writerCommitted && /^select\s+"path",\s*"content"\s+from\s+"repository_files"/i.test(query)) {
           expect(connection).toBe(metadataConnection)
           // Synchronous pre-send barrier: debug does not await returned promises.
-          const target = new URL(database)
-          execFileSync(psql, ['-X', '-w', '-v', 'ON_ERROR_STOP=1', '-c',
-            `BEGIN; UPDATE repository_files SET content=repeat('new',2048) WHERE repository_id='${push!.id}' AND path='grow.txt'; DELETE FROM repository_files WHERE repository_id='${push!.id}' AND path='delete.txt'; INSERT INTO repository_files(repository_id,path,content,content_hash,size) VALUES('${push!.id}','new.txt','writer new','writer',1); COMMIT;`,
-          ], {
+          execFileSync(process.execPath, ['-e', `
+            const postgres = require(process.argv[1])
+            const sql = postgres(process.env.ELARA_SNAPSHOT_DATABASE_URL, { max: 1, connect_timeout: 2, idle_timeout: 1 })
+            ;(async () => {
+              try {
+                await sql.begin(async (tx) => {
+                  const id = process.env.ELARA_SNAPSHOT_REPOSITORY_ID
+                  await tx.unsafe("UPDATE repository_files SET content=repeat('new',2048) WHERE repository_id=$1 AND path='grow.txt'", [id])
+                  await tx.unsafe("DELETE FROM repository_files WHERE repository_id=$1 AND path='delete.txt'", [id])
+                  await tx.unsafe("INSERT INTO repository_files(repository_id,path,content,content_hash,size) VALUES($1,'new.txt','writer new','writer',1)", [id])
+                })
+              } finally {
+                await sql.end({ timeout: 1 })
+              }
+            })()
+          `, postgresModule], {
             timeout: 5000, maxBuffer: 64 * 1024,
-            env: { ...process.env, PGCONNECT_TIMEOUT: '2', PGHOST: target.hostname, PGPORT: target.port,
-              PGUSER: decodeURIComponent(target.username), PGPASSWORD: decodeURIComponent(target.password), PGDATABASE: target.pathname.slice(1) },
+            env: { ...process.env, ELARA_SNAPSHOT_DATABASE_URL: database, ELARA_SNAPSHOT_REPOSITORY_ID: push!.id },
           })
           writerCommitted = true
         }
