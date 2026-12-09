@@ -277,7 +277,7 @@ export function fileWinsContent(row: { frontmatter: Record<string, unknown> }, p
   return { frontmatter: { ...parsed.frontmatter, type: row.frontmatter.type ?? parsed.frontmatter.type }, body: parsed.body }
 }
 
-async function backfillNote(tx: Tx, id: string, report: BackfillReport, date: string): Promise<boolean> {
+export async function backfillNote(tx: Tx, id: string, report: BackfillReport, date: string): Promise<boolean> {
   const [done] = (await tx.execute(
     sql`SELECT 1 FROM note_projections WHERE note_id = ${id} AND projection = ${BACKFILL_MARKER}`,
   )) as unknown as unknown[]
@@ -337,7 +337,13 @@ async function backfillNote(tx: Tx, id: string, report: BackfillReport, date: st
     row.body = parsed.body
     order = orderKeys(parsed.frontmatter, frontmatter)
   }
-  await tx.execute(sql`UPDATE notes SET frontmatter_src = ${JSON.stringify(order)}::json WHERE id = ${id}`)
+  await tx.execute(sql`
+    WITH changed AS (
+      UPDATE notes SET frontmatter_src = ${JSON.stringify(order)}::json
+      WHERE id = ${id} AND frontmatter_src::text IS DISTINCT FROM ${JSON.stringify(order)}
+      RETURNING vault_id
+    )
+    SELECT index_epoch_queue('vault', ARRAY(SELECT vault_id FROM changed))`)
   const revision = await revisionAtSeq(tx, id, 'migration')
   if (revision === 'adopted') report.revisions.adopted++
   if (revision === 'inserted') report.revisions.inserted++

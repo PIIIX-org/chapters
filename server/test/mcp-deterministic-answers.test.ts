@@ -22,6 +22,8 @@
 //    (and the 8-character prefixes names carry), each replaced by a label
 //    built from its fixture path;
 //  - times: the values of the keys in TIME_KEYS.
+//  - compound versions: exact owned canonical note tuples and persisted occurrence identities, including
+//    their per-world revision/hash values; source paths, coordinates and ordering are never masked.
 // Anything else that differs fails the test.
 //
 // A question `dev` answers differently in the other database names its issue
@@ -38,7 +40,7 @@ import { buildApp } from '../src/app.js'
 import { db } from '../src/db/client.js'
 import { blocks, notes, repositoryFiles } from '../src/db/schema.js'
 import { resetRateLimits } from '../src/mcp/rate-limit.js'
-import { flushProjections } from '../src/notes/projector.js'
+import { flushProjections, renderNoteFile } from '../src/notes/projector.js'
 import { createNote } from '../src/notes/store.js'
 import { syncRepositoryFiles } from '../src/repositories/store.js'
 import { flushExtraction, scheduleImportReresolution } from '../src/repositories/extraction-queue.js'
@@ -51,7 +53,7 @@ vi.mock('node:crypto', async (importOriginal) => {
   const actual = await importOriginal<typeof Crypto>()
   return { ...actual, randomUUID: () => queuedIds.shift() ?? actual.randomUUID() }
 })
-const { randomUUID } = await vi.importActual<typeof Crypto>('node:crypto')
+const { randomUUID, createHash } = await vi.importActual<typeof Crypto>('node:crypto')
 
 /**
  * A fresh id whose first 8 hex digits are `rank`, the rest random: ids sort
@@ -215,6 +217,23 @@ async function buildWorld(name: string, reverse: boolean): Promise<World> {
   for (const [id, label] of ownerLabel) labels.push([id, label])
   // Names carry the container's first 8 id characters (`name#1a2b3c4d`).
   labels.push([vaultId.slice(0, 8), '<vault8>'], [repoId.slice(0, 8), '<repository8>'])
+  const presentations = await db.execute(sql`
+    SELECT id, path, seq::text AS seq, frontmatter, frontmatter_src AS "frontmatterSrc", body
+    FROM notes WHERE vault_id = ${vaultId}`) as unknown as Array<{ id: string; path: string; seq: string; frontmatter: unknown; frontmatterSrc: unknown; body: string }>
+  for (const note of presentations) {
+    const source = { vaultId, path: note.path, id: note.id, seq: note.seq, sha256: createHash('sha256').update(renderNoteFile(note)).digest('hex'), format: 'okf-render-v1' }
+    const original = JSON.stringify(source)
+    const normalized = JSON.stringify({ ...source, seq: `<revision:${note.path}>`, sha256: `<canonical-note:${note.path}>` })
+    // The same tuple occurs in structuredContent and in its JSON text block.
+    labels.push([original, normalized], [JSON.stringify(original).slice(1, -1), JSON.stringify(normalized).slice(1, -1)])
+  }
+  const occurrences = await db.execute(sql`
+    SELECT json_build_array(repository_id::text, source_file_id::text, source_block_id, target_file_id::text,
+      target_block_id, target_name, target_qualified, via, kind, line, col) AS identity
+    FROM code_edges WHERE repository_id = ${repoId} AND kind IN ('call', 'test')`) as unknown as Array<{ identity: Array<string | number | null> }>
+  for (const { identity } of occurrences) {
+    labels.push([createHash('sha256').update(JSON.stringify(identity)).digest('hex'), `<occurrence:${identity.map((part) => part ?? 'null').join('|')}>`])
+  }
   labels.sort((a, b) => b[0].length - a[0].length)
 
   const label = (id: string) => labels.find(([known]) => known === id)?.[1] ?? id

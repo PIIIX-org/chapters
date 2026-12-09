@@ -62,7 +62,12 @@ function expiresAtAfter(days: number): string {
 }
 
 // Tools a vault-pinned token can reach at all; account-only tools would always be refused.
-const VAULT_TOOL_SCOPES: Partial<Record<McpToolInfo['scope'], true>> = { vault: true, 'vault-or-account': true, 'vault-or-repo': true }
+const VAULT_TOOL_SCOPES: Partial<Record<McpToolInfo['scope'], true>> = {
+  vault: true,
+  'vault-or-account': true,
+  'vault-or-repo': true,
+  'vault-or-repo-or-account': true,
+}
 
 /**
  * Copy differs by scope because the blast radius does: a vault-scoped token
@@ -209,11 +214,17 @@ function CreateMcpConnectionForm({
       (vaultAccess === null ||
         (VAULT_TOOL_SCOPES[t.scope] === true && PERMISSION_RANK[t.pinPermission] <= PERMISSION_RANK[vaultAccess])),
   )
+  const missingNotePermission =
+    target.scope === 'vault' &&
+    limitTools &&
+    offered.some((t) => t.name === 'find_symbols' && allowedTools.includes(t.name)) &&
+    !offered.some((t) => t.name === 'read_note' && allowedTools.includes(t.name))
 
   function handleSubmit(e: FormEvent) {
     e.preventDefault()
     const trimmed = name.trim()
     if (!trimmed) return
+    if (missingNotePermission) return
     const tools = limitTools ? allowedTools.filter((t) => offered.some((o) => o.name === t)) : []
     if (limitTools && tools.length === 0) {
       setError('Pick at least one tool, or stop limiting the tools.')
@@ -344,10 +355,15 @@ function CreateMcpConnectionForm({
               ))}
             </div>
           )}
+          {missingNotePermission && (
+            <p role="alert" className="text-xs text-destructive">
+              Vault find_symbols explains notes and requires read_note. Select read_note explicitly.
+            </p>
+          )}
         </fieldset>
       )}
       <div>
-        <Button type="submit" disabled={createConnection.isPending}>
+        <Button type="submit" disabled={createConnection.isPending || missingNotePermission}>
           Create
         </Button>
       </div>

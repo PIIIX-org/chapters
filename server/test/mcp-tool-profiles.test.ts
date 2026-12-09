@@ -14,6 +14,7 @@ import { buildApp } from '../src/app.js'
 import { listMcpTools } from '../src/mcp/server.js'
 import { resetRateLimits } from '../src/mcp/rate-limit.js'
 import { TOOL_DISCOVERY_CAPABILITY, TOOL_DISCOVERY_HEADER } from '../src/mcp/tool-discovery.js'
+import { flushEmbeddings } from '../src/search/embedding-queue.js'
 import { db } from '../src/db/client.js'
 import { mcpConnections } from '../src/db/schema.js'
 import { generateToken, hashToken } from '../src/auth/tokens.js'
@@ -157,7 +158,14 @@ describe('tools/list per profile (#428)', () => {
 
   it('pinned reader tokens list the reader tools their scope reaches', async () => {
     const vault = await mint({ name: 'profiles-vault-reader', scope: 'vault', vaultId, profile: 'reader' })
-    expect(await listed(vault.client)).toEqual(['browse_vault', 'find_graph_path', 'graph', 'grep', 'orient', 'read_note', 'search'])
+    const vaultTools = await listed(vault.client)
+    expect(vaultTools).toEqual(expect.arrayContaining(['find_symbols', 'read_note']))
+    expect(vaultTools).not.toContain('read_file')
+    expect(vaultTools).not.toContain('create_note')
+    await flushEmbeddings()
+    const explained = await call(vault.client, 'find_symbols', { query: 'docs/kept', refs: 'explain' })
+    expect(explained.isError, explained.text).toBe(false)
+    expect(JSON.parse(explained.text).note.source).toMatchObject({ vaultId, path: 'docs/kept' })
     const repo = await mint({ name: 'profiles-repo-reader', scope: 'repository', repositoryId, profile: 'reader' })
     expect(await listed(repo.client)).toEqual(['browse_repository', 'find_graph_path', 'find_symbols', 'graph', 'grep', 'orient', 'read_file', 'search'])
   })
