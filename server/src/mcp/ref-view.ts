@@ -2,12 +2,12 @@ import { z } from 'zod'
 import { sql } from '../db/client.js'
 import { openSession } from '../cache/session.js'
 import { totalLines, sliceLines, lineStarts } from '../text/lines.js'
-import { viewId, viewVersion, type RepositoryView, type ViewFile } from '../repositories/ref-index.js'
+import { REF_LIMITS, viewId, viewVersion, type RepositoryView, type ViewFile } from '../repositories/ref-index.js'
 import { searchRef } from '../repositories/ref-search.js'
 import { routeRef } from '../repositories/ref-router.js'
 import type { SearchRoute } from '../search/router.js'
 import { leanHit } from './search-hit.js'
-import { translatePattern, globToRegex, scanLimits, encodePosition, parsePosition, type GrepHit } from '../repositories/grep.js'
+import { GrepError, translatePattern, globToRegex, scanLimits, encodePosition, parsePosition, type GrepHit } from '../repositories/grep.js'
 import { checkReadArgs, codeParts, rangeTokens, MARKDOWN_PATH, targetSections, outlineFirst, outlineSection, outlineNarrow, largeNarrow, unchanged, type OutlineEntry, type Target } from './read-targets.js'
 import { inSession } from './session-reads.js'
 import { keyset, ranked, textSection, location, compareCodeUnits, type Budgeted, type Page } from './response.js'
@@ -17,6 +17,92 @@ import { McpToolError } from './errors.js'
 export const REF_INPUT = {
   ref: z.string().optional().describe('Ref'),
   overlay: z.string().optional().describe('Private diff'),
+}
+
+export const VIEW_GREP_LIMITS = { bytes: REF_LIMITS.bytes, inFlightBytes: REF_LIMITS.cachedBytes }
+let grepBytesInFlight = 0
+
+async function withViewGrepBytes<T>(bytes: number, limit: number, use: () => Promise<T>): Promise<T> {
+  if (bytes > limit || grepBytesInFlight + bytes > VIEW_GREP_LIMITS.inFlightBytes) {
+    throw new GrepError('BUSY', 'the encoded grep payload is over its byte budget; narrow it with path')
+  }
+  grepBytesInFlight += bytes
+  try {
+    return await use()
+  } finally {
+    grepBytesInFlight -= bytes
+  }
+}
+
+function gitQuotedBytes(path: string): number {
+  let bytes = 2 + 4 * Buffer.byteLength(path)
+  for (let i = 0; i < path.length; i++) {
+    const code = path.charCodeAt(i)
+    if (code >= 32 && code < 127) bytes -= code === 34 || code === 92 ? 2 : 3
+  }
+  return bytes
+}
+
+function jsonQuotedBytes(text: string): number {
+  let bytes = 2 + Buffer.byteLength(text)
+  for (let i = 0; i < text.length; i++) {
+    const code = text.charCodeAt(i)
+    if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) bytes++
+    else if (code < 32) bytes += 5
+    else if (code >= 0xd800 && code <= 0xdbff) {
+      const next = text.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) i++
+      else bytes += 3
+    } else if (code >= 0xdc00 && code <= 0xdfff) bytes += 3
+  }
+  return bytes
+}
+
+function diffWork(path: string, before: { content: string; contentHash: string } | undefined, after: { content: string; contentHash: string } | undefined, old: { sha: string; mode: string } | undefined, next: { sha: string; mode: string } | undefined, git: boolean): { bytes: number; lines: number } {
+  const quoted = gitQuotedBytes(path) + 2
+  let bytes = 'diff --git '.length + quoted + 1 + quoted + 1
+  let lines = 1
+  if (!before && next) {
+    bytes += 'new file mode '.length + next.mode.length + 1
+    lines++
+  } else if (!after && old) {
+    bytes += 'deleted file mode '.length + old.mode.length + 1
+    lines++
+  } else if (before && after && old && next && old.mode !== next.mode) {
+    bytes += 'old mode '.length + old.mode.length + 1 + 'new mode '.length + next.mode.length + 1
+    lines += 2
+  }
+  if (git) {
+    const oidLength = (next ?? old)!.sha.length
+    bytes += 'index '.length + (old?.sha.length ?? oidLength) + 2 + (next?.sha.length ?? oidLength)
+      + (old?.mode === next?.mode ? 1 + old!.mode.length : 0) + 1
+    lines++
+  }
+  if (before && after && before.contentHash === after.contentHash) return { bytes, lines }
+  const oldLines = before ? totalLines(before.content) : 0
+  const newLines = after ? totalLines(after.content) : 0
+  if (oldLines === 0 && newLines === 0) return { bytes, lines }
+  bytes += '--- '.length + (before ? quoted : '/dev/null'.length) + 1
+    + '+++ '.length + (after ? quoted : '/dev/null'.length) + 1
+    + 14 + String(oldLines).length + String(newLines).length
+  lines += 3
+  if (before && oldLines > 0) {
+    bytes += Buffer.byteLength(before.content) + oldLines
+    lines += oldLines
+    if (!before.content.endsWith('\n')) {
+      bytes += '\\ No newline at end of file'.length + 2
+      lines++
+    }
+  }
+  if (after && newLines > 0) {
+    bytes += Buffer.byteLength(after.content) + newLines
+    lines += newLines
+    if (!after.content.endsWith('\n')) {
+      bytes += '\\ No newline at end of file'.length + 2
+      lines++
+    }
+  }
+  return { bytes, lines }
 }
 /** A Markdown view file's heading sections and outline from the blocks `fileIndex` already built (paths cut, count capped, charged). */
 function sectionParts(file: ViewFile): { headings: Array<{ path: string; lines: [number, number] }>; outline: OutlineEntry[] } {
@@ -100,27 +186,56 @@ export async function searchView(view: RepositoryView, accountId: string, args: 
 
 /** PostgreSQL's bounded regex engine, exactly as normal grep; input is data, never a SQL fragment or JS regexp. */
 export async function grepView(view: RepositoryView, args: { pattern: string; path?: string; context?: number }, page: Page): Promise<Budgeted> {
-  const pattern = translatePattern(args.pattern)
-  const glob = args.path === undefined ? null : globToRegex(args.path.replace(/^(?:\.?\/)+/, ''))
-  const at = page.after(0, z.string().regex(/^0:\d+:/))
-  const after = at === null ? null : parsePosition(at)
   const limit = 20
-  const documents = JSON.stringify([...view.files.values()].map((f) => ({ path: f.path, content: f.content })))
   let rows: Array<{ path: string; line: number }>
   try {
+    const pattern = translatePattern(args.pattern)
+    const glob = args.path === undefined ? null : globToRegex(args.path.replace(/^(?:\.?\/)+/, ''))
+    const at = page.after(0, z.string().regex(/^0:\d+:/))
+    const after = at === null ? null : parsePosition(at)
+    // Acquire the connection before allocating either serialized payload.
     rows = await sql.begin(async (tx) => {
       await tx`SELECT set_config('statement_timeout', ${String(scanLimits.statementMs)}, true)`
       await tx`SELECT '' ~ ${pattern}`
-      return tx<Array<{ path: string; line: number }>>`
-        SELECT f.path, l.n::int AS line
-        FROM jsonb_to_recordset(${documents}::jsonb) AS f(path text, content text)
-        CROSS JOIN LATERAL regexp_split_to_table(f.content, chr(10)) WITH ORDINALITY AS l(text, n)
-        WHERE (${glob}::text IS NULL OR f.path ~ ${glob}) AND regexp_replace(l.text, chr(13) || '$', '') ~ ${pattern}
-          AND (${after?.path ?? null}::text IS NULL OR f.path COLLATE "C" > ${after?.path ?? ''} OR (f.path = ${after?.path ?? ''} AND l.n > ${after?.line ?? 0}))
-          AND NOT (l.text = '' AND (f.content = '' OR (right(f.content, 1) = chr(10) AND l.n = 1 + length(f.content) - length(replace(f.content, chr(10), '')))))
-        ORDER BY f.path COLLATE "C", l.n LIMIT ${limit + 1}`
+      const scan = async (files: readonly ViewFile[]): Promise<Array<{ path: string; line: number }>> => {
+        if (files.length === 0) return []
+        let bytes = 2
+        for (let i = 0; i < files.length; i++) {
+          const file = files[i]!
+          bytes += (i ? 1 : 0) + 20 + jsonQuotedBytes(file.path) + jsonQuotedBytes(file.content)
+          if (bytes > VIEW_GREP_LIMITS.bytes) throw new GrepError('BUSY', 'the encoded grep payload is over its byte budget; narrow it with path')
+        }
+        return withViewGrepBytes(bytes, VIEW_GREP_LIMITS.bytes, async () => {
+          const documents = JSON.stringify(files.map((f) => ({ path: f.path, content: f.content })))
+          return tx<Array<{ path: string; line: number }>>`
+            SELECT f.path, l.n::int AS line
+            FROM jsonb_to_recordset(${documents}::jsonb) AS f(path text, content text)
+            CROSS JOIN LATERAL regexp_split_to_table(f.content, chr(10)) WITH ORDINALITY AS l(text, n)
+            WHERE regexp_replace(l.text, chr(13) || '$', '') ~ ${pattern}
+              AND (${after?.path ?? null}::text IS NULL OR f.path COLLATE "C" > ${after?.path ?? ''} OR (f.path = ${after?.path ?? ''} AND l.n > ${after?.line ?? 0}))
+              AND NOT (l.text = '' AND (f.content = '' OR (right(f.content, 1) = chr(10) AND l.n = 1 + length(f.content) - length(replace(f.content, chr(10), '')))))
+            ORDER BY f.path COLLATE "C", l.n LIMIT ${limit + 1}`
+        })
+      }
+      if (glob === null && after === null) return scan([...view.files.values()])
+
+      let pathBytes = 2
+      let count = 0
+      for (const path of view.files.keys()) {
+        pathBytes += (count++ ? 1 : 0) + jsonQuotedBytes(path)
+        if (pathBytes > REF_LIMITS.bytes) throw new GrepError('BUSY', 'the encoded grep path set is over its byte budget')
+      }
+      return withViewGrepBytes(pathBytes, REF_LIMITS.bytes, async () => {
+        const paths = JSON.stringify([...view.files.keys()])
+        const eligible = await tx<Array<{ path: string }>>`
+          SELECT f.path FROM jsonb_array_elements_text(${paths}::jsonb) AS f(path)
+          WHERE (${glob}::text IS NULL OR f.path ~ ${glob})
+            AND (${after?.path ?? null}::text IS NULL OR f.path COLLATE "C" >= ${after?.path ?? ''})`
+        return scan(eligible.map((f) => view.files.get(f.path)!))
+      })
     })
   } catch (err) {
+    if (err instanceof GrepError) throw new McpToolError(err.code, err.message, err.field ? { field: err.field } : {})
     const code = typeof err === 'object' && err !== null && 'code' in err ? err.code : undefined
     if (code === '57014') throw new McpToolError('BUSY', 'regex scan took too long: narrow path')
     if (code === '2201B' || code === '2201C') throw new McpToolError('INVALID_ARGUMENT', 'invalid regular expression', { field: 'pattern' })
@@ -144,9 +259,9 @@ function quoteGitPath(path: string): string {
 }
 
 /**
- * What building one diff may cost, admitted per file BEFORE its lines are split or any prefixed line string exists: `lines` (both sides'
- * lines of every file that needs a body) and `bytes` (their text plus per-line prefixes). Over it the call is refused with `BUSY` naming the
- * limit, never answered with part of the patch. The response budget only applies after the whole patch text exists.
+ * What building one diff may cost, admitted per file BEFORE quoted headers or prefixed body lines are allocated:
+ * all header/mode/index/body lines and their UTF-8 patch bytes. Over the limit the call is refused with BUSY,
+ * never answered with part of the patch. The response budget applies only after the whole patch exists.
  */
 export const DIFF_LIMITS = { lines: 400_000, bytes: 16 * 1024 * 1024 }
 
@@ -185,6 +300,12 @@ export function diffView(base: RepositoryView, target: RepositoryView, path: str
       metadata.push({ path: p, kind: !old ? 'added' : !next ? 'deleted' : 'modified', reason, ...(old ? { before: { sha: old.sha, mode: old.mode } } : {}), ...(next ? { after: { sha: next.sha, mode: next.mode } } : {}) })
       continue
     }
+    const work = diffWork(p, before, after, old, next, git)
+    admitted.lines += work.lines
+    admitted.bytes += work.bytes
+    if (admitted.lines > DIFF_LIMITS.lines || admitted.bytes > DIFF_LIMITS.bytes) {
+      throw new McpToolError('BUSY', `the diff is over ${DIFF_LIMITS.lines} lines or ${DIFF_LIMITS.bytes / 1024 / 1024} MiB of patch text; narrow it with \`path\``, { field: 'diff' })
+    }
     chunks.push(`diff --git ${quoteGitPath(`a/${p}`)} ${quoteGitPath(`b/${p}`)}`)
     if (!before) chunks.push(...next ? [`new file mode ${next.mode}`] : [])
     else if (!after) chunks.push(...old ? [`deleted file mode ${old.mode}`] : [])
@@ -194,13 +315,6 @@ export function diffView(base: RepositoryView, target: RepositoryView, path: str
       chunks.push(`index ${old?.sha ?? zeros}..${next?.sha ?? zeros}${old?.mode === next?.mode ? ` ${old!.mode}` : ''}`)
     }
     if (before && after && before.contentHash === after.contentHash) continue
-    // Counted by scanning for newlines, which allocates nothing; each line then costs its text, a prefix and a separator.
-    const sides = (before ? totalLines(before.content) : 0) + (after ? totalLines(after.content) : 0)
-    admitted.lines += sides
-    admitted.bytes += (before?.content.length ?? 0) + (after?.content.length ?? 0) + 2 * sides + 256 + 2 * p.length
-    if (admitted.lines > DIFF_LIMITS.lines || admitted.bytes > DIFF_LIMITS.bytes) {
-      throw new McpToolError('BUSY', `the diff is over ${DIFF_LIMITS.lines} lines or ${DIFF_LIMITS.bytes / 1024 / 1024} MiB of patch text; narrow it with \`path\``, { field: 'diff' })
-    }
     const oldLines = !before || before.content === '' ? [] : before.content.replace(/\n$/, '').split('\n')
     const newLines = !after || after.content === '' ? [] : after.content.replace(/\n$/, '').split('\n')
     if (oldLines.length === 0 && newLines.length === 0) continue

@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { DIFF_LIMITS, diffView } from '../src/mcp/ref-view.js'
 import { McpToolError } from '../src/mcp/errors.js'
 import { BlockBudget, BlockBudgetError, codeBlocks } from '../src/repositories/code-blocks.js'
@@ -346,5 +346,72 @@ describe('diff construction budget', () => {
       expect(() => diffView(side('a', 10, make('x')), side('b', 10, make('y')), undefined)).toThrow(/BUSY|lines/)
       expect(() => diffView(side('a', 3, make('x')), side('b', 3, make('y')), undefined)).not.toThrow()
     } finally { DIFF_LIMITS.lines = lines }
+  })
+
+  const gitSide = (path: string, content: string | undefined, sha: string, mode = '100644'): RepositoryView => ({
+    ...side(sha, 0, () => ''),
+    files: new Map(content === undefined ? [] : [file(path, content)]),
+    entries: new Map(content === undefined ? [] : [[path, { path, type: 'blob', mode, sha, size: Buffer.byteLength(content) }]]),
+  })
+  const patchText = (base: RepositoryView, target: RepositoryView): string => {
+    const section = diffView(base, target, undefined).sections.find((s) => s.name === 'diff')
+    if (!section || !('text' in section)) throw new Error('missing diff section')
+    return section.text
+  }
+
+  for (const [name, before, after, width, mode] of [
+    ['ordinary', 'old\n', 'é new', 40, '100644'],
+    ['added', undefined, 'new\n', 40, '100644'],
+    ['deleted', 'old', undefined, 40, '100644'],
+    ['empty addition', undefined, '', 40, '100644'],
+    ['mode only', 'same\n', 'same\n', 40, '100755'],
+    ['SHA256', 'old\n', 'new\n', 64, '100644'],
+  ] as const) {
+    it(`charges exact quoted UTF8 headers and bodies for ${name}`, () => {
+      const path = 'src/é"\\\tfile.txt'
+      const base = gitSide(path, before, 'a'.repeat(width))
+      const target = gitSide(path, after, (name === 'mode only' ? 'a' : 'b').repeat(width), mode)
+      const patch = patchText(base, target)
+      expect(patch).toContain('\\303\\251')
+      const saved = { ...DIFF_LIMITS }
+      try {
+        DIFF_LIMITS.bytes = Buffer.byteLength(patch)
+        DIFF_LIMITS.lines = patch.split('\n').length - 1
+        expect(patchText(base, target)).toBe(patch)
+        DIFF_LIMITS.bytes--
+        expect(() => patchText(base, target)).toThrow(McpToolError)
+        DIFF_LIMITS.bytes++
+        DIFF_LIMITS.lines--
+        expect(() => patchText(base, target)).toThrow(McpToolError)
+      } finally {
+        Object.assign(DIFF_LIMITS, saved)
+      }
+    })
+  }
+
+  it('charges mode-only work cumulatively and refuses before allocating quoted headers', () => {
+    const base = gitSide('a.txt', 'same\n', 'a'.repeat(40))
+    const target = gitSide('a.txt', 'same\n', 'a'.repeat(40), '100755')
+    const secondBase = gitSide('b.txt', 'same\n', 'a'.repeat(40))
+    const secondTarget = gitSide('b.txt', 'same\n', 'a'.repeat(40), '100755')
+    const doubleBase = { ...base, files: new Map([...base.files, ...secondBase.files]), entries: new Map([...base.entries!, ...secondBase.entries!]) }
+    const doubleTarget = { ...target, files: new Map([...target.files, ...secondTarget.files]), entries: new Map([...target.entries!, ...secondTarget.entries!]) }
+    const one = patchText(base, target)
+    const saved = { ...DIFF_LIMITS }
+    try {
+      DIFF_LIMITS.bytes = Buffer.byteLength(one)
+      expect(() => patchText(doubleBase, doubleTarget)).toThrow(McpToolError)
+      DIFF_LIMITS.bytes = 1
+      const allocation = vi.spyOn(Buffer, 'from').mockImplementation(() => { throw new Error('quoted header allocated before admission') })
+      try {
+        let refusal: unknown
+        try { diffView(base, target, undefined) } catch (err) { refusal = err }
+        expect(refusal).toMatchObject({ code: 'BUSY', extra: { field: 'diff' } })
+      } finally {
+        allocation.mockRestore()
+      }
+    } finally {
+      Object.assign(DIFF_LIMITS, saved)
+    }
   })
 })

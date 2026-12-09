@@ -268,7 +268,7 @@ export async function resolveMirrorRef(dir: string, source: string, ref: string 
 /** Whether the mirror holds `commit` (with its tree): a diff base for the next sync. */
 export async function mirrorHasCommit(dir: string, commit: string): Promise<boolean> {
   try {
-    await simpleGit(dir).raw(['cat-file', '-e', `${commit}^{tree}`])
+    await readerGit(dir).raw(['cat-file', '-e', `${commit}^{tree}`])
     return true
   } catch {
     return false
@@ -305,7 +305,7 @@ async function listTree(dir: string, commit: string, maxBytes = Infinity): Promi
   let out: string
   if (Number.isFinite(maxBytes)) {
     try {
-      const raw = (await execGit('git', ['--no-replace-objects', 'ls-tree', '-r', '-l', '-z', '--full-tree', commit], { cwd: dir, env: { ...process.env, ...READER_GIT_ENV }, maxBuffer: maxBytes, timeout: 30_000, encoding: null })).stdout
+      const raw = (await execGit('git', ['--no-replace-objects', 'ls-tree', '-r', '-l', '-z', '--full-tree', commit], { cwd: dir, env: { ...READER_GIT_ENV, GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS: 'true' }, maxBuffer: maxBytes, timeout: 30_000, encoding: null })).stdout
       if (!isUtf8(raw)) throw new Error('Git ref contains non-UTF-8 paths')
       out = raw.toString('utf8')
     } catch (err) {
@@ -327,7 +327,7 @@ function readBlobs(dir: string, shas: string[]): Promise<Map<string, Buffer>> {
   const blobs = new Map<string, Buffer>()
   if (shas.length === 0) return Promise.resolve(blobs)
   return new Promise((resolve, reject) => {
-    const child = spawn('git', ['cat-file', '--batch'], { cwd: dir, env: { ...process.env, ...READER_GIT_ENV }, stdio: ['pipe', 'pipe', 'pipe'] })
+    const child = spawn('git', ['cat-file', '--batch'], { cwd: dir, env: { ...READER_GIT_ENV, GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS: 'true' }, stdio: ['pipe', 'pipe', 'pipe'] })
     const chunks: Buffer[] = []
     let stderr = ''
     child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))

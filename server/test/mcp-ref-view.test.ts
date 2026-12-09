@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
@@ -6,13 +6,13 @@ import { mkdtemp, mkdir, realpath, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { simpleGit } from 'simple-git'
-import { and, eq } from 'drizzle-orm'
+import { and, eq, sql } from 'drizzle-orm'
 import type { FastifyInstance } from 'fastify'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { buildApp } from '../src/app.js'
 import { config } from '../src/config.js'
-import { db } from '../src/db/client.js'
+import { db, sql as pgSql } from '../src/db/client.js'
 import { blocks, repositories, repositoryFiles, repositoryShares, teams, teamMemberships } from '../src/db/schema.js'
 import { syncRepositoryFiles } from '../src/repositories/store.js'
 import { flushExtraction } from '../src/repositories/extraction-queue.js'
@@ -21,10 +21,12 @@ import { viewQueries, refQueryStats, VIEW_GRAPH_LIMITS } from '../src/repositori
 import { refSearchStats } from '../src/repositories/ref-search.js'
 import { MAX_ROUTED } from '../src/search/router.js'
 import { gitMirrorDir, openMirror, recordMirrorSource, removeGitMirror, withMirrorLock } from '../src/repositories/git-mirror.js'
-import { sourceIdentity } from '../src/repositories/source-identity.js'
+import { contentHash, sourceIdentity } from '../src/repositories/source-identity.js'
 import { parseCacheStats } from '../src/repositories/blob-cache.js'
 import { resetRateLimits } from '../src/mcp/rate-limit.js'
 import { createActiveUser, loginCookie } from './helpers.js'
+import { grepView, VIEW_GREP_LIMITS } from '../src/mcp/ref-view.js'
+import type { Page } from '../src/mcp/response.js'
 
 let app: FastifyInstance
 let owner: Client
@@ -175,6 +177,357 @@ afterAll(async () => {
 })
 
 describe('ref and overlay consumers (#676/#471)', () => {
+  it('admits indexed UTF8 content before transfer, not stale size/hash, with a same-path decoded-byte control', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, repoId))
+    const [push] = await db.insert(repositories).values({ name: 'ref-byte-observer', ownerId: source!.ownerId, ingestionMethod: 'agent_push' }).returning()
+    const options = (pgSql as unknown as { options: { transform: { value: { from?: (value: unknown, column: unknown) => unknown } } } }).options
+    const valueTransform = options.transform.value
+    const savedFrom = valueTransform.from
+    const savedLimit = REF_LIMITS.bytes
+    let decoded = 0
+    try {
+      await db.insert(repositoryFiles).values(Array.from({ length: 32 }, (_, i) => ({
+        repositoryId: push!.id, path: `f${String(i).padStart(2, '0')}.txt`, content: 'seed', contentHash: 'stale', size: 1,
+      })))
+      valueTransform.from = function (value, column) {
+        if (typeof value === 'string') decoded += Buffer.byteLength(value)
+        return savedFrom ? savedFrom.call(valueTransform, value, column) : value
+      }
+      REF_LIMITS.bytes = 64 * 1024
+      const traffic: number[] = []
+      for (const perFile of [8192, 262144]) {
+        await db.update(repositoryFiles).set({ content: sql`repeat('x', ${perFile})` }).where(eq(repositoryFiles.repositoryId, push!.id))
+        decoded = 0
+        await expect(repositoryViewAt(source!.ownerId, push!.id, {})).rejects.toMatchObject({ code: 'BUSY' })
+        traffic.push(decoded)
+      }
+      // Same client, transaction projection and nonraw Drizzle decoding as the actual loader.
+      decoded = 0
+      const control = await db.transaction((tx) => tx.select({ path: repositoryFiles.path, content: repositoryFiles.content })
+        .from(repositoryFiles).where(eq(repositoryFiles.repositoryId, push!.id)))
+      expect(control.reduce((sum, f) => sum + Buffer.byteLength(f.content), 0)).toBe(8 * 1024 * 1024)
+      expect(decoded).toBeGreaterThanOrEqual(8 * 1024 * 1024)
+      expect(traffic[0]).toBeLessThan(64 * 1024)
+      expect(traffic[1]).toBeLessThan(64 * 1024)
+      // This observes decoded string-value UTF8 bytes, not wire framing, RSS or performance.
+    } finally {
+      valueTransform.from = savedFrom
+      REF_LIMITS.bytes = savedLimit
+      await db.delete(repositories).where(eq(repositories.id, push!.id))
+    }
+  })
+
+  it('returns the admitted indexed snapshot across a real concurrent grow/delete/insert', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, repoId))
+    const [push] = await db.insert(repositories).values({ name: 'ref-snapshot', ownerId: source!.ownerId, ingestionMethod: 'agent_push' }).returning()
+    const original = [
+      { path: 'delete.txt', content: 'old delete\n' },
+      { path: 'grow.txt', content: 'old grow\n' },
+      { path: 'keep.txt', content: 'old keep\n' },
+    ]
+    type Debug = (connection: number, query: string, parameters: unknown[], ...rest: unknown[]) => void
+    const options = (pgSql as unknown as { options: { debug: Debug | boolean } }).options
+    const savedDebug = options.debug
+    const savedLimit = REF_LIMITS.bytes
+    let metadataConnection: number | undefined
+    let writerCommitted = false
+    try {
+      const psql = process.env.ELARA_TEST_PSQL
+      const database = process.env.DATABASE_URL
+      if (!psql || !database) throw new Error('owned test psql and DATABASE_URL must be explicitly bound')
+      await db.insert(repositoryFiles).values(original.map((f) => ({ ...f, repositoryId: push!.id, contentHash: 'stale', size: 1 })))
+      REF_LIMITS.bytes = 128
+      options.debug = (connection, query, parameters, ...rest) => {
+        if (typeof savedDebug === 'function') savedDebug.call(options, connection, query, parameters, ...rest)
+        if (!parameters.includes(push!.id)) return
+        if (query.includes('octet_length')) metadataConnection = connection
+        if (!writerCommitted && /^select\s+"path",\s*"content"\s+from\s+"repository_files"/i.test(query)) {
+          expect(connection).toBe(metadataConnection)
+          // Synchronous pre-send barrier: debug does not await returned promises.
+          const target = new URL(database)
+          execFileSync(psql, ['-X', '-w', '-v', 'ON_ERROR_STOP=1', '-c',
+            `BEGIN; UPDATE repository_files SET content=repeat('new',2048) WHERE repository_id='${push!.id}' AND path='grow.txt'; DELETE FROM repository_files WHERE repository_id='${push!.id}' AND path='delete.txt'; INSERT INTO repository_files(repository_id,path,content,content_hash,size) VALUES('${push!.id}','new.txt','writer new','writer',1); COMMIT;`,
+          ], {
+            timeout: 5000, maxBuffer: 64 * 1024,
+            env: { ...process.env, PGCONNECT_TIMEOUT: '2', PGHOST: target.hostname, PGPORT: target.port,
+              PGUSER: decodeURIComponent(target.username), PGPASSWORD: decodeURIComponent(target.password), PGDATABASE: target.pathname.slice(1) },
+          })
+          writerCommitted = true
+        }
+      }
+      const view = await repositoryViewAt(source!.ownerId, push!.id, {})
+      expect(writerCommitted).toBe(true)
+      expect([...view.files].map(([path, f]) => ({ path, content: f.content }))).toEqual(original)
+      expect(view.tree).toBe(contentHash(original.map((f) => `${f.path}\0${contentHash(f.content)}`).join('\n')))
+      options.debug = savedDebug
+      const written = await db.select({ path: repositoryFiles.path, content: repositoryFiles.content })
+        .from(repositoryFiles).where(eq(repositoryFiles.repositoryId, push!.id))
+      expect(written.map((f) => f.path).sort()).toEqual(['grow.txt', 'keep.txt', 'new.txt'])
+      expect(written.find((f) => f.path === 'grow.txt')!.content.length).toBeGreaterThan(REF_LIMITS.bytes)
+    } finally {
+      options.debug = savedDebug
+      REF_LIMITS.bytes = savedLimit
+      await db.delete(repositories).where(eq(repositories.id, push!.id))
+    }
+  })
+
+  it('admits cumulative UTF8 bytes exactly and rejects touched overlay source before loading it', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, repoId))
+    const [push] = await db.insert(repositories).values({ name: 'ref-byte-boundary', ownerId: source!.ownerId, ingestionMethod: 'agent_push' }).returning()
+    const saved = REF_LIMITS.bytes
+    try {
+      await db.insert(repositoryFiles).values([
+        { repositoryId: push!.id, path: 'z.txt', content: 'éé', contentHash: 'stale', size: 1 },
+        { repositoryId: push!.id, path: 'a.txt', content: 'ok', contentHash: 'stale', size: 1 },
+      ])
+      REF_LIMITS.bytes = 5
+      await expect(repositoryViewAt(source!.ownerId, push!.id, {})).rejects.toMatchObject({ code: 'BUSY' })
+      REF_LIMITS.bytes = 6
+      const view = await repositoryViewAt(source!.ownerId, push!.id, {})
+      expect([...view.files.keys()]).toEqual(['a.txt', 'z.txt'])
+      expect(view.files.get('z.txt')!.content).toBe('éé')
+      await db.update(repositoryFiles).set({ content: sql`repeat('x',2097153)` }).where(and(eq(repositoryFiles.repositoryId, push!.id), eq(repositoryFiles.path, 'a.txt')))
+      REF_LIMITS.bytes = 4 * 1024 * 1024
+      await expect(repositoryViewAt(source!.ownerId, push!.id, { overlay: 'diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-x\n+y\n' }))
+        .rejects.toMatchObject({ code: 'INVALID_ARGUMENT', field: 'overlay' })
+    } finally {
+      REF_LIMITS.bytes = saved
+      await db.delete(repositories).where(eq(repositories.id, push!.id))
+    }
+  })
+
+  it('preserves local Git binding and refuses distinct peeled branch/tag and DWIM competitors', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, localId))
+    const local = simpleGit(localRoot)
+    const name = 'ref-ambiguity-676'
+    try {
+      await local.raw(['update-ref', `refs/heads/${name}`, first])
+      await local.raw(['-c', 'user.name=Ref test', '-c', 'user.email=ref-test@elara.local', 'tag', '-a', name, second, '-m', 'different'])
+      await expect(repositoryViewAt(source!.ownerId, localId, { ref: name })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+      expect((await repositoryViewAt(source!.ownerId, localId, { ref: `refs/heads/${name}` })).commit).toBe(first)
+      expect((await repositoryViewAt(source!.ownerId, localId, { ref: `refs/tags/${name}` })).commit).toBe(second)
+      await local.raw(['-c', 'user.name=Ref test', '-c', 'user.email=ref-test@elara.local', 'tag', '-f', '-a', name, first, '-m', 'same'])
+      expect((await repositoryViewAt(source!.ownerId, localId, { ref: name })).commit).toBe(first)
+      await local.raw(['update-ref', `refs/heads/heads/${name}`, second])
+      await expect(repositoryViewAt(source!.ownerId, localId, { ref: `heads/${name}` })).rejects.toMatchObject({ code: 'INVALID_ARGUMENT' })
+      expect((await repositoryViewAt(source!.ownerId, localId, { ref: `refs/heads/heads/${name}` })).commit).toBe(second)
+    } finally {
+      for (const ref of [`refs/heads/${name}`, `refs/tags/${name}`, `refs/heads/heads/${name}`]) await local.raw(['update-ref', '-d', ref])
+    }
+  })
+
+  it('does not inherit an ambient GIT_DIR even when its wrong commit exists in the registered store', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, localId))
+    const ambient = await realpath(await mkdtemp(join(config.localReposRoot, 'ambient-ref-')))
+    const old = process.env.GIT_DIR
+    const name = 'ambient-binding-676'
+    try {
+      const foreign = simpleGit(ambient)
+      await foreign.raw(['init', '--quiet', '--initial-branch=main'])
+      await foreign.addConfig('user.email', 'ref-test@elara.local')
+      await foreign.addConfig('user.name', 'Ref test')
+      await writeFile(join(ambient, 'wrong.ts'), 'export const wrongStore = true\n')
+      await foreign.add('.')
+      await foreign.commit('foreign')
+      await foreign.raw(['branch', name])
+      await simpleGit(localRoot).raw(['fetch', '--quiet', '--no-tags', ambient, 'HEAD'])
+      await simpleGit(localRoot).raw(['update-ref', `refs/heads/${name}`, first])
+      clearRefCache()
+      process.env.GIT_DIR = join(ambient, '.git')
+      const view = await repositoryViewAt(source!.ownerId, localId, { ref: name })
+      expect(view.commit).toBe(first)
+      expect(view.files.get('src/api.ts')!.content).toBe(BASE)
+      expect(view.files.has('wrong.ts')).toBe(false)
+    } finally {
+      if (old === undefined) delete process.env.GIT_DIR
+      else process.env.GIT_DIR = old
+      await simpleGit(localRoot).raw(['update-ref', '-d', `refs/heads/${name}`])
+      await rm(ambient, { recursive: true, force: true })
+      clearRefCache()
+    }
+  })
+
+  for (const overlay of [false, true]) {
+    for (const invalid of [{ pattern: '', field: 'pattern' }, { pattern: '(a)\\1', field: 'pattern' }, { pattern: 'retained', path: '{broken', field: 'path' }]) {
+      it(`returns public grep INVALID_ARGUMENT/${invalid.field} for ${JSON.stringify(invalid)} with ${overlay ? 'overlay' : 'ref'}`, async () => {
+        const { field, ...args } = invalid
+        const result = await call('grep', { ref: second, ...(overlay ? { overlay: OVERLAY } : {}), ...args })
+        expect(result.error).toBe(true)
+        expect(result.body).toMatchObject({ error: { code: 'INVALID_ARGUMENT', field } })
+      })
+    }
+  }
+
+  it('filters eligible grep paths before charging exact encoded content and recovers after refusal', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, repoId))
+    const [push] = await db.insert(repositories).values({ name: 'grep-encoded', ownerId: source!.ownerId, ingestionMethod: 'agent_push' }).returning()
+    const saved = { ...VIEW_GREP_LIMITS }
+    const selector = 'diff --git a/__selector.md b/__selector.md\n--- /dev/null\n+++ b/__selector.md\n@@ -0,0 +1 @@\n+selector\n'
+    try {
+      await db.insert(repositoryFiles).values([
+        { repositoryId: push!.id, path: 'keep.txt', content: 'needle\n', contentHash: 'keep', size: 1 },
+        { repositoryId: push!.id, path: 'quoted.txt', content: '"\\\t\n'.repeat(64), contentHash: 'quoted', size: 1 },
+      ])
+      VIEW_GREP_LIMITS.bytes = 64
+      VIEW_GREP_LIMITS.inFlightBytes = 4096
+      const refused = await call('grep', { repositoryId: push!.id, overlay: selector, pattern: 'needle' })
+      expect(refused.error).toBe(true)
+      expect(refused.body).toMatchObject({ error: { code: 'BUSY' } })
+      const narrow = await answer('grep', { repositoryId: push!.id, overlay: selector, pattern: 'needle', path: 'keep.txt' })
+      expect(narrow.hits).toEqual([expect.objectContaining({ path: 'keep.txt', line: 1 })])
+      expect((await answer('grep', { repositoryId: push!.id, overlay: selector, pattern: 'needle', path: 'absent*' })).hits).toEqual([])
+      const view = await repositoryViewAt(source!.ownerId, push!.id, { overlay: selector })
+      const pathBytes = Buffer.byteLength(JSON.stringify([...view.files.keys()]))
+      const documentBytes = Buffer.byteLength(JSON.stringify([{ path: 'keep.txt', content: 'needle\n' }]))
+      VIEW_GREP_LIMITS.bytes = documentBytes
+      VIEW_GREP_LIMITS.inFlightBytes = pathBytes + documentBytes - 1
+      const sumRefusal = await call('grep', { repositoryId: push!.id, overlay: selector, pattern: 'needle', path: 'keep.txt' })
+      expect(sumRefusal.body).toMatchObject({ error: { code: 'BUSY' } })
+      VIEW_GREP_LIMITS.inFlightBytes++
+      expect((await answer('grep', { repositoryId: push!.id, overlay: selector, pattern: 'needle', path: 'keep.txt' })).hits)
+        .toEqual([expect.objectContaining({ path: 'keep.txt', line: 1 })])
+    } finally {
+      Object.assign(VIEW_GREP_LIMITS, saved)
+      await db.delete(repositories).where(eq(repositories.id, push!.id))
+    }
+  })
+
+  it('does not serialize grep documents while waiting for a pool connection', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, repoId))
+    const [push] = await db.insert(repositories).values({ name: 'grep-pool-wait', ownerId: source!.ownerId, ingestionMethod: 'agent_push' }).returning()
+    const reserved: Array<{ release(): void }> = []
+    let pending: Promise<Awaited<ReturnType<typeof grepView>>> | undefined
+    const serialize = JSON.stringify
+    let waiting = true
+    let serializedWhileWaiting = false
+    let spy: ReturnType<typeof vi.spyOn> | undefined
+    try {
+      await db.insert(repositoryFiles).values({ repositoryId: push!.id, path: 'pool-wait.txt', content: 'needle\n', contentHash: 'pool', size: 7 })
+      const view = await repositoryViewAt(source!.ownerId, push!.id, {})
+      const max = (pgSql as unknown as { options: { max: number } }).options.max
+      for (let i = 0; i < max; i++) reserved.push(await pgSql.reserve())
+      spy = vi.spyOn(JSON, 'stringify').mockImplementation((value, replacer, space) => {
+        if (waiting && Array.isArray(value) && value.some((f) => f?.path === 'pool-wait.txt' && typeof f.content === 'string')) serializedWhileWaiting = true
+        return serialize(value, replacer, space)
+      })
+      pending = grepView(view, { pattern: 'needle' }, { after: () => null } as unknown as Page)
+      await new Promise<void>((resolve) => setImmediate(resolve))
+      expect(serializedWhileWaiting).toBe(false)
+      waiting = false
+      for (const connection of reserved.splice(0)) connection.release()
+      const result = await pending
+      const hits = result.sections.find((s) => s.name === 'hits')
+      expect(hits && 'items' in hits ? hits.items : []).toEqual([expect.objectContaining({ path: 'pool-wait.txt', line: 1 })])
+    } finally {
+      waiting = false
+      for (const connection of reserved) connection.release()
+      spy?.mockRestore()
+      if (pending) await Promise.allSettled([pending])
+      await db.delete(repositories).where(eq(repositories.id, push!.id))
+    }
+  })
+
+  it('charges overlapping native grep payloads and releases them after query and serialization failure', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, repoId))
+    const [push] = await db.insert(repositories).values({ name: 'grep-overlap', ownerId: source!.ownerId, ingestionMethod: 'agent_push' }).returning()
+    const saved = { ...VIEW_GREP_LIMITS }
+    const begin = pgSql.begin.bind(pgSql)
+    let release!: () => void
+    let entered!: () => void
+    const hold = new Promise<void>((resolve) => { release = resolve })
+    const reached = new Promise<void>((resolve) => { entered = resolve })
+    let deadline: ReturnType<typeof setTimeout> | undefined
+    let first: Promise<Awaited<ReturnType<typeof grepView>>> | undefined
+    let held = false
+    const spy = vi.spyOn(pgSql, 'begin')
+    try {
+      await db.insert(repositoryFiles).values({ repositoryId: push!.id, path: 'overlap.txt', content: 'needle\n', contentHash: 'overlap', size: 7 })
+      const view = await repositoryViewAt(source!.ownerId, push!.id, {})
+      let failQuery = false
+      let abortedDocumentQuery = false
+      // Keep actual SQL/results. Gate completion, then inject a real transaction abort.
+      spy.mockImplementation(((callback: (tx: unknown) => Promise<unknown>) => begin(async (tx) => callback(new Proxy(tx, {
+        apply(target, thisArg, args: unknown[]) {
+          const documentQuery = Array.isArray(args[0]) && args[0].join('').includes('jsonb_to_recordset')
+          if (failQuery && documentQuery) {
+            return (async () => {
+              await expect(target`SELECT 1 / 0`).rejects.toMatchObject({ code: '22012' })
+              try {
+                return await Reflect.apply(target, thisArg, args)
+              } catch (error) {
+                expect(error).toMatchObject({ code: '25P02' })
+                abortedDocumentQuery = true
+                throw error
+              }
+            })()
+          }
+          const query = Reflect.apply(target, thisArg, args) as Promise<unknown>
+          if (!held && documentQuery) {
+            held = true
+            return query.then(async (rows) => { entered(); await hold; return rows })
+          }
+          return query
+        },
+      })))) as typeof pgSql.begin)
+      const bytes = Buffer.byteLength(JSON.stringify([{ path: 'overlap.txt', content: 'needle\n' }]))
+      VIEW_GREP_LIMITS.bytes = bytes
+      VIEW_GREP_LIMITS.inFlightBytes = bytes
+      const page = { after: () => null } as unknown as Page
+      first = grepView(view, { pattern: 'needle' }, page)
+      await Promise.race([reached, new Promise<never>((_, reject) => { deadline = setTimeout(() => reject(new Error('native grep gate not reached')), 5000) })])
+      await expect(grepView(view, { pattern: 'needle' }, page)).rejects.toMatchObject({ code: 'BUSY' })
+      release()
+      await first
+      failQuery = true
+      await expect(grepView(view, { pattern: 'needle' }, page)).rejects.toMatchObject({ code: '22012' })
+      expect(abortedDocumentQuery).toBe(true)
+      failQuery = false
+      spy.mockRestore()
+      const serialize = JSON.stringify
+      const serialization = vi.spyOn(JSON, 'stringify').mockImplementation((value, replacer, space) => {
+        if (Array.isArray(value) && value.some((f) => f?.path === 'overlap.txt' && typeof f.content === 'string')) throw new Error('injected serialization failure')
+        return serialize(value, replacer, space)
+      })
+      try {
+        await expect(grepView(view, { pattern: 'needle' }, page)).rejects.toThrow('injected serialization failure')
+      } finally {
+        serialization.mockRestore()
+      }
+      const recovered = await grepView(view, { pattern: 'needle' }, page)
+      const hits = recovered.sections.find((s) => s.name === 'hits')
+      expect(hits && 'items' in hits ? hits.items : []).toEqual([expect.objectContaining({ path: 'overlap.txt', line: 1 })])
+      VIEW_GREP_LIMITS.bytes--
+      await expect(grepView(view, { pattern: 'needle' }, page)).rejects.toMatchObject({ code: 'BUSY' })
+    } finally {
+      clearTimeout(deadline)
+      release()
+      spy.mockRestore()
+      if (first) await Promise.allSettled([first])
+      Object.assign(VIEW_GREP_LIMITS, saved)
+      await db.delete(repositories).where(eq(repositories.id, push!.id))
+    }
+  })
+
+  it('uses native Unicode glob and C-order cursor semantics across grep pages', async () => {
+    const [source] = await db.select().from(repositories).where(eq(repositories.id, repoId))
+    const [push] = await db.insert(repositories).values({ name: 'grep-unicode-cursor', ownerId: source!.ownerId, ingestionMethod: 'agent_push' }).returning()
+    const selector = 'diff --git a/__selector.md b/__selector.md\n--- /dev/null\n+++ b/__selector.md\n@@ -0,0 +1 @@\n+selector\n'
+    try {
+      const paths = ['\u{10000}.txt', '\uE000.txt']
+      await db.insert(repositoryFiles).values(paths.map((path) => ({
+        repositoryId: push!.id, path, content: 'needle\n'.repeat(12), contentHash: 'unicode', size: 84,
+      })))
+      const firstPage = await answer('grep', { repositoryId: push!.id, overlay: selector, pattern: 'needle', path: '?.txt' })
+      const cursor = firstPage.truncated && firstPage.truncated.cursor
+      if (!cursor) throw new Error('24 actual hits must expose a grep cursor')
+      const nextPage = await answer('grep', { repositoryId: push!.id, overlay: selector, pattern: 'needle', path: '?.txt', cursor })
+      const hits = [...firstPage.hits ?? [], ...nextPage.hits ?? []]
+      expect(hits.map((h) => h.path)).toEqual([...Array<string>(12).fill('\uE000.txt'), ...Array<string>(12).fill('\u{10000}.txt')])
+      expect(nextPage.truncated).toBe(false)
+    } finally {
+      await db.delete(repositories).where(eq(repositories.id, push!.id))
+    }
+  })
   it('serves commit-bound bytes, targeted symbols and outlines instead of current shared rows', async () => {
     expect((await answer('read_file', { path: 'src/api.ts' })).commit).toBe(first)
     const old = await answer('read_file', { path: 'src/api.ts', ref: first, outline: false })

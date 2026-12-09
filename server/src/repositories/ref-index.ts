@@ -1,13 +1,15 @@
 import { createHash } from 'node:crypto'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { readFile, realpath } from 'node:fs/promises'
 import { resolve, sep } from 'node:path'
-import { eq } from 'drizzle-orm'
+import { eq, sql } from 'drizzle-orm'
 import { db } from '../db/client.js'
 import { repositories, repositoryFiles } from '../db/schema.js'
 import { config } from '../config.js'
 import { resolveRepositoryAccess } from './permissions.js'
 import { contentHash, sourceIdentity } from './source-identity.js'
-import { readerGit, scanMirrorTree, withMirrorLock, gitMirrorDir, resolveMirrorRef, MirrorRefError, MirrorReadLimitError, type TreeEntry } from './git-mirror.js'
+import { READER_GIT_ENV, readerGit, resolveRefListing, scanMirrorTree, withMirrorLock, gitMirrorDir, resolveMirrorRef, MirrorRefError, MirrorReadLimitError, type TreeEntry } from './git-mirror.js'
 import { EXTRACTOR_VERSION, extractStructure, isSupportedLanguage, type ExtractedSymbol, type ExtractionResult } from './extraction.js'
 import { parsed } from './blob-cache.js'
 import { BlockBudget, BlockBudgetError, codeBlocks, type BlockBounds, type CodeBlock } from './code-blocks.js'
@@ -45,6 +47,42 @@ export const VIEW_BLOCK_BOUNDS: BlockBounds = { lineChars: 240, skeletonChars: 3
 export const REF_LIMITS = { files: 20_000, bytes: 32 * 1024 * 1024, cachedBytes: 64 * 1024 * 1024, trees: 8, generatedBytes: 192 * 1024 * 1024, blocks: 400_000, overlayGeneratedBytes: 32 * 1024 * 1024, overlayBlocks: 50_000 }
 export class RefError extends Error {
   constructor(readonly code: 'INVALID_ARGUMENT' | 'NOT_FOUND' | 'BUSY' | 'NOT_SYNCED', message: string, readonly field = 'ref') { super(message) }
+}
+
+const execGit = promisify(execFile)
+
+async function resolveLocalCommit(dir: string, ref: string): Promise<string> {
+  const options = {
+    cwd: dir,
+    env: { ...READER_GIT_ENV, GIT_TEST_DISALLOW_ABBREVIATED_OPTIONS: 'true' },
+    maxBuffer: 64 * 1024,
+    timeout: 30_000,
+  }
+  try {
+    const commit = (await execGit('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], options)).stdout.trim()
+    if (ref === 'HEAD' || ref.startsWith('refs/') || /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(ref)) return commit
+    const listing = [`${commit}\t${ref}`]
+    for (const name of [`refs/heads/${ref}`, `refs/tags/${ref}`]) {
+      try {
+        await execGit('git', ['show-ref', '--verify', '--quiet', '--', name], options)
+      } catch (err) {
+        if (typeof err === 'object' && err !== null && 'code' in err && err.code === 1
+          && 'killed' in err && !err.killed && 'signal' in err && err.signal === null) continue
+        throw err
+      }
+      const peeled = (await execGit('git', ['rev-parse', '--verify', '--end-of-options', `${name}^{commit}`], options)).stdout.trim()
+      listing.push(`${peeled}\t${name}`)
+    }
+    resolveRefListing(listing.join('\n'), ref)
+    return commit
+  } catch (err) {
+    if (err instanceof MirrorRefError && err.kind === 'ambiguous') throw new RefError('INVALID_ARGUMENT', err.message)
+    if (typeof err === 'object' && err !== null && (
+      'code' in err && err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER'
+      || 'killed' in err && err.killed
+    )) throw new MirrorReadLimitError('Git ref lookup exceeded the ref byte/time budget')
+    throw err
+  }
 }
 export interface ViewFile {
   id: string
@@ -244,16 +282,26 @@ export async function repositoryViewAt(userId: string, repositoryId: string, arg
       // The effective configuration (system, global, repository, worktree, `include.path` files and GIT_CONFIG_* variables), not one file of it.
       const settings = await git.raw(['config', '--list', '--includes'])
       if (/^(?:remote\..*\.promisor=|remote\..*\.partialclonefilter=|extensions\.partialclone=)/im.test(settings)) throw new RefError('INVALID_ARGUMENT', 'a partial-clone (promisor) local repository is not supported for ref reads: its objects may not be local')
-      const commit = (await git.raw(['rev-parse', '--verify', '--end-of-options', `${args.ref}^{commit}`])).trim()
+      const commit = await resolveLocalCommit(dir, args.ref)
       base = await treeView(repositoryId, sourceIdentity(repo), dir, commit)
     } else {
       if (args.ref !== undefined) throw new RefError('INVALID_ARGUMENT', 'this ingestion source has no Git refs; use the indexed tree without ref')
-      const files = await db.select({ path: repositoryFiles.path, content: repositoryFiles.content }).from(repositoryFiles).where(eq(repositoryFiles.repositoryId, repositoryId)).limit(REF_LIMITS.files + 1)
+      const paths = args.overlay === undefined ? null : new Set(parseOverlay(args.overlay).map((p) => p.path))
+      const files = await db.transaction(async (tx) => {
+        const sizes = await tx.select({
+          path: repositoryFiles.path,
+          bytes: sql<number>`octet_length(${repositoryFiles.content})`,
+        }).from(repositoryFiles).where(eq(repositoryFiles.repositoryId, repositoryId)).limit(REF_LIMITS.files + 1)
+        if (paths && sizes.reduce((sum, f) => sum + (paths.has(f.path) ? f.bytes : 0), 0) > OVERLAY_MAX_PARSED) {
+          throw new OverlayError('overlay files are over 2 MiB of source to read')
+        }
+        if (sizes.length > REF_LIMITS.files || sizes.reduce((sum, f) => sum + f.bytes, 0) > REF_LIMITS.bytes) {
+          throw new RefError('BUSY', `ref exceeds the bounded index (${REF_LIMITS.files} files, ${REF_LIMITS.bytes / 1024 / 1024} MiB); no partial index was served`)
+        }
+        return tx.select({ path: repositoryFiles.path, content: repositoryFiles.content })
+          .from(repositoryFiles).where(eq(repositoryFiles.repositoryId, repositoryId))
+      }, { isolationLevel: 'repeatable read', accessMode: 'read only' })
       files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)
-      if (args.overlay !== undefined) {
-        const paths = new Set(parseOverlay(args.overlay).map((p) => p.path))
-        if (files.reduce((sum, f) => sum + (paths.has(f.path) ? Buffer.byteLength(f.content) : 0), 0) > OVERLAY_MAX_PARSED) throw new OverlayError('overlay files are over 2 MiB of source to read')
-      }
       // Indexed pushes/folders do not prove a Git commit. Name the exact content tree instead.
       const tree = contentHash(files.map((f) => `${f.path}\0${contentHash(f.content)}`).join('\n'))
       base = await buildView(repositoryId, sourceIdentity(repo), tree, files, [])
