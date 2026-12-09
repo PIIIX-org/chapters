@@ -1,6 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import type { FastifyInstance } from 'fastify'
-import { eq } from 'drizzle-orm'
+import { and, eq } from 'drizzle-orm'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js'
 import { buildApp } from '../src/app.js'
@@ -8,6 +8,7 @@ import { db } from '../src/db/client.js'
 import { blocks, repositoryFiles } from '../src/db/schema.js'
 import { resetRateLimits } from '../src/mcp/rate-limit.js'
 import { syncRepositoryFiles } from '../src/repositories/store.js'
+import { MAX_RESULT_ITEMS, resetIsolatedChild } from '../src/repositories/extraction-child.js'
 import { flushExtraction } from '../src/repositories/extraction-queue.js'
 import { createHash } from 'node:crypto'
 import { createActiveUser, loginCookie } from './helpers.js'
@@ -199,4 +200,116 @@ describe('find_symbols overlay', () => {
     expect(json.skipped).toBeUndefined()
     expect(json.results[0]).toMatchObject({ path: 'src/café.ts', name: 'cafeTwo', startLine: 4 })
   })
+})
+
+// #988: a Swift file is parsed by a child process. When it cannot be, the file is reported, with why, and the indexed
+// symbols of the file stay in the answer: the agent is not told its symbol does not exist because a parse was missing.
+describe('find_symbols overlay of a Swift file (#988)', () => {
+  const realExecPath = process.execPath
+  const SWIFT = 'public func openThing() {}\n'
+  const SWIFT_OVERLAY = '--- a/Sources/Thing.swift\n+++ b/Sources/Thing.swift\n@@ -1,1 +1,2 @@\n public func openThing() {}\n+public func newThing() {}\n'
+  type SwiftAnswer = Answer & {
+    skippedBecause?: Record<string, string>
+    overlayTruncated?: Record<string, string>
+  }
+  const findSwift = async (query: string, overlay: string, extra: Record<string, unknown> = {}) => {
+    const r = await ask(owner, { query, overlay, ...extra })
+    expect(r.isError, r.text.slice(0, 300)).toBe(false)
+    return JSON.parse(r.text) as SwiftAnswer
+  }
+
+  beforeAll(async () => {
+    await syncRepositoryFiles(repoId, [{ path: 'Sources/Thing.swift', content: SWIFT }], ['Sources/Thing.swift'], { commit: COMMIT })
+    await flushExtraction()
+  }, 60_000)
+
+  afterEach(() => {
+    Object.defineProperty(process, 'execPath', { value: realExecPath })
+    resetIsolatedChild()
+    vi.restoreAllMocks()
+  })
+
+  it('finds the symbol the overlay adds to a Swift file, with no note', async () => {
+    const json = await findSwift('newThing', SWIFT_OVERLAY)
+    expect(json.results[0]).toMatchObject({ path: 'Sources/Thing.swift', name: 'newThing', startLine: 2 })
+    expect(json.skipped).toBeUndefined()
+    expect(json.skippedBecause).toBeUndefined()
+    expect(json.overlayTruncated).toBeUndefined()
+  })
+
+  it('lists a Swift file it could not parse in `skipped` with the reason, and keeps that file’s indexed symbols', async () => {
+    vi.spyOn(console, 'warn').mockImplementation(() => {})
+    resetIsolatedChild()
+    Object.defineProperty(process, 'execPath', { value: '/usr/bin/false' })
+    const json = await findSwift('openThing', SWIFT_OVERLAY)
+    expect(json.skipped).toEqual(['Sources/Thing.swift'])
+    expect(json.skippedBecause?.['Sources/Thing.swift']).toMatch(/Swift parser process exited/)
+    expect(json.overlayTruncated).toBeUndefined()
+    // The stored hit is still there: the overlay's own parse of this file is what is missing.
+    expect(json.results.map((r) => [r.path, r.name, r.id.startsWith('overlay:')])).toEqual([['Sources/Thing.swift', 'openThing', false]])
+  })
+
+  it('reports partial Swift extraction on searches and cursor continuation', async () => {
+    const path = 'Sources/Thing.swift'
+    const content = SWIFT + Array.from(
+      { length: MAX_RESULT_ITEMS + 1 },
+      (_, i) => `func filler${i}() {}\n`,
+    ).join('')
+    const swiftDiff = '--- a/Sources/Thing.swift\n+++ b/Sources/Thing.swift\n' +
+      '@@ -1,1 +1,1 @@\n-public func openThing() {}\n+public func newThing() {}\n'
+
+    expect((await find('openThing')).results.some((r) => r.path === path && r.name === 'openThing')).toBe(true)
+    await db.update(repositoryFiles).set({ content }).where(
+      and(eq(repositoryFiles.repositoryId, repoId), eq(repositoryFiles.path, path)),
+    )
+    try {
+      const broad = await findSwift('Thing', swiftDiff)
+      expect(broad.overlayTruncated?.[path]).toMatch(/2 symbols or imports left out:.*30000 items/)
+      expect(broad.skipped).toBeUndefined()
+      expect(broad.skippedBecause).toBeUndefined()
+      expect(broad.results.some((r) => r.id === 'overlay:Sources/Thing.swift:1:newThing')).toBe(true)
+
+      const removed = await findSwift('openThing', swiftDiff)
+      expect(removed.overlayTruncated?.[path]).toMatch(/2 symbols or imports left out:.*30000 items/)
+      expect(removed.results).toEqual([])
+      expect(removed.truncated).toBe(false)
+
+      // Distinct long paths make the first 50 hits span groups, not one compact count.
+      const paths = Array.from(
+        { length: 6 },
+        (_, i) => `A/Thing${i}/${'x'.repeat(190)}/${'y'.repeat(190)}.ts`,
+      )
+      const additions = paths.map((p, i) =>
+        `--- /dev/null\n+++ b/${p}\n@@ -0,0 +1,1 @@\n+export function added${i}() {}\n`,
+      ).join('')
+      const diff = additions + swiftDiff
+      const first = await findSwift('Thing', diff, { limit: 50, budget_tokens: 768 })
+      expect(first.overlayTruncated?.[path]).toMatch(/2 symbols or imports left out:.*30000 items/)
+      expect(first.truncated).not.toBe(false)
+      const continuation = first.truncated as { cursor: string | null }
+      expect(continuation.cursor).toEqual(expect.any(String))
+      expect(Array.isArray(first.results)).toBe(true)
+      expect(first.results.length).toBeGreaterThan(0)
+
+      const next = await findSwift('Thing', diff, {
+        limit: 50,
+        budget_tokens: 768,
+        cursor: continuation.cursor,
+      })
+      expect(next.overlayTruncated).toEqual(first.overlayTruncated)
+      expect(Array.isArray(next.results)).toBe(true)
+      expect(next.results.length).toBeGreaterThan(0)
+
+      // Pages may contain full hits or location strings, depending on the budget ladder.
+      const locationOf = (hit: Hit | string) =>
+        typeof hit === 'string' ? hit : `${hit.path}#L${hit.startLine}` +
+          (hit.endLine === hit.startLine ? '' : `-L${hit.endLine}`)
+      const firstLocations = new Set((first.results as Array<Hit | string>).map(locationOf))
+      expect((next.results as Array<Hit | string>).some((hit) => firstLocations.has(locationOf(hit)))).toBe(false)
+    } finally {
+      await db.update(repositoryFiles).set({ content: SWIFT }).where(
+        and(eq(repositoryFiles.repositoryId, repoId), eq(repositoryFiles.path, path)),
+      )
+    }
+  }, 120_000)
 })
