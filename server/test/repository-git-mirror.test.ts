@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { execFileSync } from 'node:child_process'
 import { existsSync } from 'node:fs'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type * as SimpleGit from 'simple-git'
@@ -16,6 +17,8 @@ import { getRepositoryFile, listRepositoryFiles } from '../src/repositories/stor
 import { embedder } from '../src/search/embeddings.js'
 import { createActiveUser, loginCookie } from './helpers.js'
 import { metricsSnapshot } from '../src/monitoring/metrics.js'
+import { mirrorHasCommit } from '../src/repositories/git-mirror.js'
+import { clearRefCache, repositoryViewAt } from '../src/repositories/ref-index.js'
 
 // #684: a git sync fetches into a persistent mirror instead of cloning the
 // whole repository again (#542: 71 MB every 5 minutes), and only files whose
@@ -136,6 +139,7 @@ describe('git sync into a persistent mirror (#684)', () => {
     await syncAndDrain(repo.id)
 
     expect(gitCalls).not.toContain('clone')
+    expect(gitCalls).not.toContain('fetch')
     expect(parsed).toEqual([])
     expect(embedCalls).toBe(0)
     const after = metricsSnapshot()
@@ -143,6 +147,85 @@ describe('git sync into a persistent mirror (#684)', () => {
     expect({ hit: after.caches.git_mirror!.hit - before.caches.git_mirror!.hit, miss: after.caches.git_mirror!.miss - before.caches.git_mirror!.miss }).toEqual({ hit: 1, miss: 0 })
     const [row] = await db.select().from(repositories).where(eq(repositories.id, repo.id))
     expect(row!.syncStatus).toBe('idle')
+  })
+
+  for (const state of ['unstamped', 'foreign', 'missing'] as const) {
+    it(`repairs an unchanged remote whose mirror is ${state} and serves its original source`, async () => {
+      const { remoteUrl } = await makeRemote({ 'one.ts': ONE })
+      const { repo, owner } = await makeRepo(remoteUrl)
+      await syncAndDrain(repo.id)
+      const dir = mirrorDir(repo.id)
+      if (state === 'missing') await rm(dir, { recursive: true })
+      else if (state === 'unstamped') await simpleGit(dir).raw(['config', '--unset-all', 'elara.source'])
+      else await simpleGit(dir).raw(['config', 'elara.source', 'different-source'])
+      clearRefCache()
+      await expect(repositoryViewAt(owner.id, repo.id, {})).rejects.toMatchObject({ code: 'NOT_SYNCED' })
+      resetCounts()
+      await syncAndDrain(repo.id)
+      expect(gitCalls).toContain('fetch')
+      const view = await repositoryViewAt(owner.id, repo.id, {})
+      expect(view.files.get('one.ts')!.content).toBe(ONE)
+      const [row] = await db.select().from(repositories).where(eq(repositories.id, repo.id))
+      expect(row!.syncStatus).toBe('idle')
+      expect(view.commit).toBe(row!.lastSyncedCommit)
+    })
+  }
+
+  it('never reports an unchanged mirror healthy from a replacement hiding its missing original tree', async () => {
+    const { remoteUrl, workDir, git } = await makeRemote({ 'one.ts': ONE })
+    const { repo, owner } = await makeRepo(remoteUrl)
+    await syncAndDrain(repo.id)
+    const dir = mirrorDir(repo.id)
+    const mirror = simpleGit(dir)
+    const [synced] = await db.select().from(repositories).where(eq(repositories.id, repo.id))
+    const original = synced!.lastSyncedCommit!
+    const tree = (await mirror.raw(['--no-replace-objects', 'rev-parse', `${original}^{tree}`])).trim()
+    await git.checkoutLocalBranch('replacement-only')
+    await writeFile(join(workDir, 'one.ts'), TWO)
+    await git.add('.')
+    await git.commit('replacement not pushed to remote')
+    const replacement = (await git.revparse(['HEAD'])).trim()
+    // Retain the target in the fetch itself: this mirror prunes unreachable objects.
+    await mirror.raw(['fetch', '--quiet', '--no-tags', workDir, `${replacement}:refs/elara-tests/replacement-fixture`])
+    await mirror.raw(['replace', original, replacement])
+    // fetch.unpackLimit=1 deliberately packs mirrors. Move only this owned
+    // fixture's packs outside lookup, then unpack complete objects as loose files.
+    const packDir = join(dir, 'objects', 'pack')
+    const stored = await makeTempDir('elara-owned-original-packs-')
+    const packed = (await readdir(packDir)).filter((name) => /\.(?:pack|idx|rev)$/.test(name))
+    for (const name of packed) await rename(join(packDir, name), join(stored, name))
+    for (const name of packed.filter((value) => value.endsWith('.pack'))) {
+      execFileSync('git', ['--git-dir', dir, 'unpack-objects', '-r'], {
+        input: await readFile(join(stored, name)), timeout: 5000, maxBuffer: 64 * 1024,
+        env: { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_NO_LAZY_FETCH: '1' },
+      })
+    }
+    const looseTree = join(dir, 'objects', tree.slice(0, 2), tree.slice(2))
+    expect(existsSync(looseTree), 'owned original tree was unpacked with no packed duplicate').toBe(true)
+    await rm(looseTree)
+    expect((await mirror.raw(['--no-replace-objects', 'rev-parse', '--verify', `${original}^{commit}`])).trim()).toBe(original)
+    expect(await mirrorHasCommit(dir, replacement)).toBe(true)
+    clearRefCache()
+    expect(await mirrorHasCommit(dir, original)).toBe(false)
+    await expect(repositoryViewAt(owner.id, repo.id, {})).rejects.toMatchObject({ code: 'NOT_FOUND' })
+    resetCounts()
+    const before = metricsSnapshot()
+    let failure: unknown
+    try { await syncAndDrain(repo.id) } catch (err) { failure = err }
+    const after = metricsSnapshot()
+    expect(after.caches.git_mirror!.hit - before.caches.git_mirror!.hit).toBe(0)
+    expect(after.caches.git_mirror!.miss - before.caches.git_mirror!.miss).toBe(1)
+    const [row] = await db.select().from(repositories).where(eq(repositories.id, repo.id))
+    if (failure) {
+      expect(row!.syncStatus).toBe('error')
+      expect(row!.lastSyncError).toBeTruthy()
+    } else {
+      expect(row!.syncStatus).toBe('idle')
+      clearRefCache()
+      const repaired = await repositoryViewAt(owner.id, repo.id, {})
+      expect(repaired.commit).toBe(original)
+      expect(repaired.files.get('one.ts')!.content).toBe(ONE)
+    }
   })
 
   it('an upstream one-file commit fetches into the mirror and re-processes exactly that file', async () => {
